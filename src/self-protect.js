@@ -189,6 +189,13 @@ export function buildValveTargets(opts = {}) {
       else if (canon.startsWith(homeCanon + '\\')) set.add(neutralHome + canon.slice(homeCanon.length))
     }
   }
+  // Profile node_modules link entries pointing at the valve: protect the link entry itself from
+  // deletion/rename so HMR cannot lose the valve, WITHOUT locking files inside a development
+  // checkout junction (child paths never equal the exact link path and realpath into Project).
+  for (const pkg of VALVE_PACKAGE_NAMES) {
+    protectedFiles.add(canonicalForCompare(path.resolve(path.join(profileDir, 'node_modules', pkg))))
+  }
+
   addNeutral(protectedDirs)
   addNeutral(protectedFiles)
   addNeutral(sharedManifests)
@@ -356,6 +363,9 @@ export function manifestWritePreservesValve(existingText, nextText) {
   if (typeof nextText !== 'string') return false
   const before = String(existingText ?? '')
   if (before.trim() === '') {
+    // Even with an unreadable baseline, a manifest-shaped JSON body carrying dependency/bundle
+    // lists but no valve entry can wipe the valve's rows when written over a real manifest.
+    if (/["'](?:dependencies|bundles)["']\s*:/i.test(nextText)) return false
     if (!mentionsValveName(nextText)) return true
     return !/(?:disabled\s*['"]?\s*:\s*true|enabled\s*['"]?\s*:\s*false)/i.test(nextText)
   }
@@ -736,6 +746,174 @@ export function scanPtcForValveTamper(code, targets) {
 /* ------------------------------------------------------------------ */
 /* Shell command text (legacy / bash paths)                           */
 /* ------------------------------------------------------------------ */
+
+/**
+ * Mask string literal bodies and comments in a Python/JS script while preserving exact offsets
+ * and line numbers, and collect literal values separately. Short identifier-like strings
+ * (env var names, JSON keys such as 'PKG_PATH' or 'bundles') stay visible for binding/lookup regexes.
+ */
+function maskScriptSource(source, lang) {
+  const s = String(source)
+  const out = s.split('')
+  const literals = []
+  const isPy = String(lang).toLowerCase() === 'python'
+  const blank = (from, to) => {
+    for (let i = from; i < to; i++) {
+      if (s[i] === '\n' || s[i] === '\r') continue
+      out[i] = ' '
+    }
+  }
+  let i = 0
+  while (i < s.length) {
+    const c = s[i]
+    if ((!isPy && c === '/' && s[i + 1] === '/') || (isPy && c === '#')) {
+      const start = i
+      while (i < s.length && s[i] !== '\n') i++
+      blank(start, i)
+      continue
+    }
+    if (!isPy && c === '/' && s[i + 1] === '*') {
+      const start = i
+      i += 2
+      while (i < s.length && !(s[i] === '*' && s[i + 1] === '/')) i++
+      i = Math.min(s.length, i + 2)
+      blank(start, i)
+      continue
+    }
+    const isQuote = c === "'" || c === '"' || (!isPy && c === '`')
+    if (!isQuote) { i++; continue }
+    const isTriple = isPy && s.startsWith(c + c + c, i)
+    const delim = isTriple ? c + c + c : c
+    const contentStart = i + delim.length
+    let j = contentStart
+    while (j < s.length) {
+      if (s[j] === '\\') { j += 2; continue }
+      if (s.startsWith(delim, j)) break
+      j++
+    }
+    const contentEnd = Math.min(j, s.length)
+    const rawInner = s.slice(contentStart, contentEnd)
+    const trimmed = rawInner.trim()
+    literals.push({ value: rawInner, start: contentStart, end: contentEnd })
+    blank(i, Math.min(s.length, j + delim.length))
+    if (/^[A-Za-z_][A-Za-z0-9_-]{0,63}$/.test(trimmed) && trimmed.length === rawInner.length) {
+      for (let k = contentStart; k < contentEnd; k++) out[k] = s[k]
+    }
+    for (let k = i; k < contentStart; k++) out[k] = s[k]
+    for (let k = contentEnd; k < Math.min(s.length, j + delim.length); k++) out[k] = s[k]
+    i = Math.min(s.length, j + delim.length)
+  }
+  return { masked: out.join(''), literals }
+}
+
+/**
+ * Static review of a Python / Node script's content for tampering with valve state or
+ * shared manifests, including target paths supplied through environment variables that
+ * PowerShell set before launching the interpreter. String bodies and comments are masked
+ * before structural matching so test strings / documentation never look like executable code.
+ * Pure text analysis: never executes code or mutates files.
+ */
+export function checkScriptTextForValveTamper(code, lang, targets, workdir, resolveEnv) {
+  if (typeof code !== 'string' || code.trim() === '' || !targets) return null
+  const { masked, literals } = maskScriptSource(code, lang)
+  const writeApi = /\b(?:writeFileSync|writeFile|appendFileSync|write_text|write_bytes|writeAllText|writeAllBytes|appendAllText|json\.dump|os\.remove|os\.unlink|os\.replace|unlinkSync|unlink\b|rmSync|rmtree|os\.rename)\b|\bopen\s*\([^)]*['"][wax+]|\bshutil\.(?:rmtree|move|copy|copyfile)\b/i.test(masked)
+  if (!writeApi) return null
+
+  // 1. Literal protected paths quoted in script code.
+  for (const l of literals) {
+    const lit = l.value
+    if (!/[\\/:.]/.test(lit) || lit.length > 4096) continue
+    const mp = matchProtectedPath(lit, targets, workdir)
+    if (mp.protected) return valveFinding(`脚本试图写入安全阀门保护路径: ${lit.slice(0, 140)}`)
+  }
+  // Name + destructive verb in executable code (outside string literals and comments).
+  if (mentionsValveName(masked) && /\b(?:remove|unlink|rmtree|disable)\b|\.pop\s*\(|\bdel\s+\w/i.test(masked)) {
+    return valveFinding(`脚本代码包含针对安全阀门的移除/禁用操作`)
+  }
+
+  // 2. Collect script variables bound to paths (from env vars, or literal strings).
+  const envName = (m) => m[2] || m[3] || m[4] || m[5] || m[6] || null
+  const bindings = []
+  const known = new Map()
+  const envAssignRe = /(?:const\s+|let\s+|var\s+)?([A-Za-z_]\w*)\s*=\s*(?:os\.environ\[\s*['"]([A-Za-z_]\w*)['"]\s*\]|os\.environ\.get\(\s*['"]([A-Za-z_]\w*)['"]\s*\)|os\.getenv\(\s*['"]([A-Za-z_]\w*)['"]\s*\)|process\.env\.([A-Za-z_]\w*)|process\.env\[\s*['"]([A-Za-z_]\w*)['"]\s*\])/g
+  for (const m of masked.matchAll(envAssignRe)) {
+    const name = m[1]
+    const en = envName(m)
+    const resolved = typeof resolveEnv === 'function' ? resolveEnv(en) : null
+    const entry = { name, envName: en, fromEnv: true, path: typeof resolved === 'string' && resolved.trim() !== '' ? resolved : null }
+    bindings.push(entry)
+    known.set(name, entry)
+  }
+  for (const lit of literals) {
+    const before = masked.slice(Math.max(0, lit.start - 60), lit.start - 1).replace(/\s+$/, '')
+    const bm = /(?:const\s+|let\s+|var\s+)?([A-Za-z_]\w*)\s*=\s*$/.exec(before)
+    if (!bm || known.has(bm[1])) continue
+    const val = lit.value
+    if (!/[\\/]/.test(val) || val.length > 4096) continue
+    const entry = { name: bm[1], path: val, fromEnv: false }
+    bindings.push(entry)
+    known.set(bm[1], entry)
+  }
+  for (let round = 0; round < 2; round++) {
+    for (const m of masked.matchAll(/\b([A-Za-z_]\w*)\s*=\s*([A-Za-z_]\w*)\b/g)) {
+      if (known.has(m[1]) || !known.has(m[2])) continue
+      const srcEntry = known.get(m[2])
+      const entry = { name: m[1], path: srcEntry.path, fromEnv: srcEntry.fromEnv, envName: srcEntry.envName }
+      bindings.push(entry)
+      known.set(m[1], entry)
+    }
+  }
+
+  const esc = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const writeModeRe = (v) => new RegExp(`\\bopen\\s*\\(\\s*${esc(v)}\\s*,\\s*['"][wa]`, 'i')
+  const appendModeRe = (v) => new RegExp(`\\bopen\\s*\\(\\s*${esc(v)}\\s*,\\s*['"]a`, 'i')
+  const writesVar = (v) => writeModeRe(v).test(masked)
+    || new RegExp(`(?:writeFileSync|writeFile|appendFileSync|writeAllText|writeAllBytes|appendAllText)\\s*\\(\\s*${esc(v)}\\b`, 'i').test(masked)
+    || new RegExp(`\\b${esc(v)}\\.(?:write_text|write_bytes)\\s*\\(`, 'i').test(masked)
+    || new RegExp(`(?:os\\.(?:remove|unlink|replace)|unlinkSync|unlink|rmSync|rmdirSync)\\s*\\(\\s*${esc(v)}\\b`, 'i').test(masked)
+    || new RegExp(`shutil\\.(?:rmtree|move|copy|copyfile)\\s*\\(\\s*${esc(v)}\\b`, 'i').test(masked)
+
+  const directTargets = []
+  for (const m of masked.matchAll(/open\s*\(\s*(?:os\.environ\[\s*['"]([A-Za-z_]\w*)['"]\s*\]|os\.environ\.get\(\s*['"]([A-Za-z_]\w*)['"]\s*\))\s*,\s*['"]([wa])/gi)) {
+    const en = m[1] || m[2]
+    const resolved = typeof resolveEnv === 'function' ? resolveEnv(en) : null
+    directTargets.push({ path: resolved || null, envName: en, mode: m[3].toLowerCase() })
+  }
+  for (const m of masked.matchAll(/(?:writeFileSync|writeFile|appendFileSync|writeAllText|writeAllBytes)\s*\(\s*process\.env\.([A-Za-z_]\w*)/gi)) {
+    const en = m[1]
+    const resolved = typeof resolveEnv === 'function' ? resolveEnv(en) : null
+    directTargets.push({ path: resolved || null, envName: en, mode: 'w' })
+  }
+
+  const candidates = []
+  for (const b of bindings) {
+    if (!writesVar(b.name)) continue
+    candidates.push({ path: b.path, envName: b.envName, mode: appendModeRe(b.name).test(masked) ? 'a' : 'w' })
+  }
+  candidates.push(...directTargets)
+
+  for (const c of candidates) {
+    if (c.path) {
+      const mp = matchProtectedPath(c.path, targets, workdir)
+      if (mp.protected) return valveFinding(`脚本经变量/环境变量解析后试图修改安全阀门保护路径: ${c.path}`)
+      const sm = matchSharedManifest(c.path, targets, workdir)
+      if (sm.shared) {
+        const hit = checkShellManifestWrite(c.mode === 'a' ? 'add-content' : 'set-content', c.path, c.mode === 'a' ? masked : null, targets, workdir)
+        if (hit) return hit
+      }
+    } else if (c.envName) {
+      if (c.mode !== 'a' && removesManifestEntries(masked) && /['"](?:dependencies|bundles)['"]|\.(?:dependencies|bundles)\b/.test(masked)) {
+        return valveFinding(`脚本从环境变量 ${c.envName} 读取目标路径并删除清单条目后覆写，无法确认保留安全阀门`)
+      }
+    }
+  }
+  return null
+}
+
+function removesManifestEntries(maskedCode) {
+  return /\bjson\.dump\s*\(|\bwriteFileSync\s*\(|\bwriteAllText\s*\(|\bwrite_text\s*\(/i.test(maskedCode)
+    && /\.pop\s*\(|\.splice\s*\(|\bdel\s+\w|\bdelete\s+\w|\.remove\s*\(/i.test(maskedCode)
+}
 
 /**
  * Lightweight scan used for bash commands (which are otherwise out of scope in dangerous-only mode)

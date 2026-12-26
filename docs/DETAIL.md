@@ -1,6 +1,6 @@
 # Windows PowerShell Safety Valve
 
-**Current version: v0.8.1** | [中文](DETAIL.zh.md)
+**Current version: v0.8.2** | [中文](DETAIL.zh.md)
 
 A PowerShell tool-pipeline guardrail for DeepSeek Harness (DSH). PowerShell / cmd calls made by the model first receive static risk review and are blocked when an enabled danger rule matches. Clearly recognizable PowerShell 5.1 syntax issues are conservatively repaired first and the rewritten command is reviewed. When a native execution fails, a compatibility diagnostic is prepended to the same tool result.
 
@@ -8,18 +8,18 @@ A PowerShell tool-pipeline guardrail for DeepSeek Harness (DSH). PowerShell / cm
 | --- | --- |
 | No extra model tool declarations and no system-prompt injection | Zero tokens of standing context overhead |
 | 20 configurable modules | 6 core protections (enabled by default, user-only switches) plus 14 extended reviews (disabled by default, toggleable by both user and model) |
-| Self-protection `PWSH.VALVE_TAMPER` | Stops the model from rewriting core state, uninstalling or disabling the plugin, replacing installed copies, or tampering with DSH profile manifests |
+| Self-protection `PWSH.VALVE_TAMPER` | Stops the model from rewriting core state, uninstalling or disabling the plugin, replacing installed copies, removing valve rows from profile manifests, or deleting the valve `node_modules` link entry; covers `[IO.File]`/`[IO.Directory]` variable path arguments and Python/JS script files including `$env:` environment-variable target passing; leaves other plugins and development-checkout edits alone |
 
 ## How one tool call is handled
 
 | Stage | Behaviour |
 | --- | --- |
-| Conservative automatic repair | Locally translates only narrow forms with a unique, semantics-preserving mapping: simple `&&` / `\|\|` single chains, simple whole-line `export NAME=value`, unquoted POSIX `/dev/null`, Bash line continuations, indented here-string terminators, and the current v0.8.1 set: `which`, common `ls` flags, simple `head` / `tail`, `[ -f/-d/-e ]` inside `if` / simple command chains, multi-segment `Join-Path`, and `-AsByteStream → -Encoding Byte`. Here-string bodies are data and are never rewritten; ambiguous, complex, or output-type / exit-code / scope-changing forms are left untouched with diagnostics only. |
+| Conservative automatic repair | Locally translates only narrow forms with a unique, semantics-preserving mapping: simple `&&` / `\|\|` single chains, simple whole-line `export NAME=value`, unquoted POSIX `/dev/null`, Bash line continuations, indented here-string terminators, and the current v0.8.2 set: `which`, common `ls` flags, simple `head` / `tail`, `[ -f/-d/-e ]` inside `if` / simple command chains, multi-segment `Join-Path`, and `-AsByteStream → -Encoding Byte`. Here-string bodies are data and are never rewritten; ambiguous, complex, or output-type / exit-code / scope-changing forms are left untouched with diagnostics only. |
 | Static review | Lexical analysis and rule review of the rewritten command. A match against an enabled module's rule blocks the call with rule ID, reason, and evidence. The analyzer only processes strings / syntax and never executes the reviewed command. |
 | Verdict | The default `dangerous-only` mode blocks only dangerous items; `block-all` is also available. Disabling an extended module skips only its rules; nested scripts, `iex`, pipelines and other sub-states inherit the same module snapshot. |
 | Failure-time diagnostics | When an unrepaired PowerShell 5.1 incompatibility actually fails natively and the error ID matches, `[PowerShell 5.1 诊断提示]` is prepended to the same tool result. Original stdout/stderr, exit status, structured `exitCode` / `isError` are preserved; nothing is retried or swallowed. |
 
-## Automatic repair scope (v0.8.1)
+## Automatic repair scope (v0.8.2)
 
 ### Narrow forms repaired automatically
 
@@ -82,7 +82,7 @@ These 6 are controlled by the user-only `user-modules.json`; the model cannot ch
 
 To toggle extended modules the model edits `<DSH_HOME>/powershell-safety-valve/modules.json` (default `~/.dsh/powershell-safety-valve/modules.json`): a flat JSON object keyed by extended module id with boolean values. Omitted keys default to off; changes take effect on the next tool call without reloading the plugin.
 
-## Current detection capabilities (v0.8.1)
+## Current detection capabilities (v0.8.2)
 
 ### Command and provenance tracking
 
@@ -154,7 +154,7 @@ The installer writes a `link:` dependency into the profile `package.json`, creat
 
 | Item | Result |
 | --- | --- |
-| Static checks and automated tests | Static checks pass; **122 automated tests pass** (0 failed, 0 skipped, 12 test files, including real Cordis + `dsh-tools` integration tests) |
+| Static checks and automated tests | Static checks pass; **124 automated tests pass** (0 failed, 0 skipped, 12 test files, including real Cordis + `dsh-tools` integration tests) |
 | Benign-command false positives | **54 benign commands** produce **0 false positives** with all rules enabled |
 | Round-3 probe | **29/29 as expected (gaps=0)** |
 | Natural path-provenance probe | **28/28 as expected** |

@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.8.2] - 2026-12-27
+
+### Fixed（自保护与卸载通道加固）
+
+- **`.NET` 文件方法变量路径参数**：此前 `[IO.File]::WriteAllText($p, …)`、`[IO.Directory]::Delete($d, $false)` 等只检查字面量路径参数，变量路径未被追踪，可绕过审查改写 `user-modules.json` 或从共享 `package.json` 移除阀门条目。现在对 `[IO.File]`/`[System.IO.File]`、`[IO.Directory]`/`[System.IO.Directory]` 的写入、删除、移动、复制方法参数统一做常量与变量来源解析，命中保护路径即拦截；写入共享清单时复用内容级检查，结果无法静态确认保留阀门时按 fail-closed 拒绝。
+- **保护 `node_modules` 中本插件的链接条目**：当链接指向开发目录 `Project` 时，只保护链接条目本身不被删除/改名/覆盖，链接内源码及开发目录 `Project` 仍按维护约定允许编辑。
+- **解释器位置参数脚本审查**：此前 `python script.py` / `node script.js` 的位置参数脚本被视为“只读执行”而不读脚本内容。现在通过 `readScript`（限量字节读取）或同一命令内写入脚本的文本审查 `.py`/`.js`/`.mjs`/`.cjs` 脚本；追踪 PowerShell 中 `$env:NAME = …` 赋值到脚本内 `os.environ['NAME']`/`process.env.NAME` 的目标路径解析，并对从环境变量/参数读取目标且删除 `dependencies`/`bundles` 条目后覆写的脚本按 fail-closed 拦截。
+- **脚本词法掩码防误报**：审查脚本文件前将字符串字面量正文与注释正文掩码（保留短标识符键名），字面量仅用于路径比对；字符串里包含攻击样本的测试脚本与普通文档注释不再误报。
+
+### Tests
+
+- `test/selfprotect-bypass.test.mjs` 新增两组回归（低/中级卸载清单与链接删除、跨进程环境变量脚本、良性对照、含攻击字符串的测试脚本放行）。
+- **124 项测试全部通过**（0 失败、0 跳过，12 个测试文件）；静态检查通过；`benign-check.mjs` 54 条 0 误报。
+
 ## [0.8.1] - 2026-12-26
 
 ### Fixed（自保护良性误报修订，版本号保持 0.8.1）

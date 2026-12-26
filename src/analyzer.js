@@ -16,7 +16,7 @@ import { classifyPath, normalizePath, expandMacros, isProtectedForAcl } from './
 import {
   VALVE_TAMPER_RULE, matchProtectedPath, mentionsValveName, protectedPathMentioned,
   matchSharedManifest, checkShellManifestWrite,
-  scanPtcForValveTamper, valveFinding,
+  scanPtcForValveTamper, valveFinding, checkScriptTextForValveTamper, canonicalForCompare,
 } from './self-protect.js'
 
 /* ------------------------------------------------------------------ */
@@ -514,6 +514,7 @@ export function createState(options = {}) {
   return {
     findings: [],
     constants: new Map(),
+    scriptWrites: options.scriptWrites ?? new Map(),
     tainted: new Map(),
     objects: new Map(),
     aliases: new Map(),
@@ -662,7 +663,7 @@ function analyzeNestedSource(text, state, label) {
     maxAnalysisDepth: state.maxDepth, maxInputChars: state.maxInputChars,
     readScript: state.readScript, language: state.language, fileStack: state.fileStack,
     protectedTargets: state.protectedTargets, workdir: state.cdWorkdir ?? state.workdir,
-    moduleStates: state.moduleStates ?? null,
+    moduleStates: state.moduleStates ?? null, scriptWrites: state.scriptWrites,
   })
   // Nested inline code runs in the same scope: propagate tracked literal constants and taint.
   sub.constants = new Map(state.constants)
@@ -1623,11 +1624,225 @@ function valveTamperFromText(text, state, workdir) {
  * Runs after alias resolution and before wrapper expansion; nested/encoded payloads are analyzed
  * recursively with the same protected targets.
  */
+/* --- Structural .NET file API and script-content tamper checks --- */
+
+const DOTNET_WRITE_METHODS = new Set(['writealltext', 'writeallbytes', 'appendalltext', 'createtext', 'create', 'openwrite'])
+const DOTNET_FILE_METHODS = new Set([...DOTNET_WRITE_METHODS, 'open', 'replace', 'delete', 'move', 'copy'])
+const SCRIPT_CODE_EXT_RE = /\.(?:py|pyw|mjs|cjs|js)$/i
+
+function splitTopLevelCommaText(text) {
+  const s = String(text ?? '')
+  if (s.trim() === '') return []
+  let tokens
+  try { tokens = tokenize(s) } catch { return [s.trim()] }
+  const pieces = []
+  let start = 0
+  let depth = 0
+  for (const t of tokens) {
+    if (t.type !== 'op') continue
+    if (t.value === '(' || t.value === '{' || t.value === '[') depth++
+    else if (t.value === ')' || t.value === '}' || t.value === ']') depth = Math.max(0, depth - 1)
+    else if (t.value === ',' && depth === 0) {
+      pieces.push(s.slice(start, t.start).trim())
+      start = t.end
+    }
+  }
+  pieces.push(s.slice(start).trim())
+  return pieces.filter(p => p !== '')
+}
+
+/** Find static [IO.File]::... / [System.IO.Directory]::... calls in raw command text with balanced parens. */
+function findDotNetFileCalls(rawText) {
+  const out = []
+  const s = String(rawText ?? '')
+  const re = /\[(?:system\.)?io\.(file|directory)\]::([a-z]+)\s*\(/gi
+  let m
+  while ((m = re.exec(s)) !== null) {
+    const openIdx = re.lastIndex - 1
+    let depth = 0
+    let quote = ''
+    let closeIdx = -1
+    for (let i = openIdx; i < s.length; i++) {
+      const c = s[i]
+      if (quote) {
+        if (c === '`' && quote === '"') { i++; continue }
+        if (c === quote) quote = ''
+        continue
+      }
+      if (c === "'" || c === '"') { quote = c; continue }
+      if (c === '(') depth++
+      else if (c === ')') { depth--; if (depth === 0) { closeIdx = i; break } }
+    }
+    if (closeIdx < 0) continue
+    const inner = s.slice(openIdx + 1, closeIdx)
+    out.push({
+      kind: m[1].toLowerCase(),
+      method: m[2].toLowerCase(),
+      argRaws: splitTopLevelCommaText(inner),
+      raw: s.slice(m.index, closeIdx + 1),
+    })
+    re.lastIndex = closeIdx + 1
+  }
+  return out
+}
+
+function resolveDotNetArg(rawArg, state) {
+  const t = String(rawArg ?? '').trim()
+  if (!t) return null
+  const v = resolveConstantExpression(t, state)
+  if (typeof v === 'string' && v !== '') return expandValveVars(expandMacros(v), state)
+  if (/^\$[a-z_][a-z0-9_]*$/i.test(t)) {
+    const known = state.constants?.get(t.toLowerCase())
+    if (typeof known === 'string') return expandValveVars(expandMacros(known), state)
+  }
+  return null
+}
+
+/** Review one parsed .NET File/Directory call; returns a finding descriptor or null. */
+function checkDotNetCallTamper(call, state, workdir) {
+  const { kind, method, argRaws, raw } = call
+  if (!DOTNET_FILE_METHODS.has(method)) return null
+  const targets = state.protectedTargets
+  const vals = argRaws.map(r => resolveDotNetArg(r, state))
+  const checkProtectedOrShared = (p, verb, content) => {
+    if (typeof p !== 'string' || p.trim() === '') return null
+    const mp = matchProtectedPath(p, targets, workdir)
+    if (mp.protected) return valveFinding(`[IO.${kind === 'file' ? 'File' : 'Directory'}]::${method} 试图修改/删除安全阀门保护路径: ${p} → ${mp.target}`)
+    if (matchSharedManifest(p, targets, workdir).shared) {
+      const hit = checkShellManifestWrite(verb, p, content, targets, workdir)
+      if (hit) return valveFinding(`${method} 试图修改共享清单且可能影响安全阀门配置: ${p}`)
+      // Unknown non-verifiable appends/copies to shared manifests are fail-closed.
+      if ((verb === 'add-content' || verb === 'set-content') && content === null) {
+        return valveFinding(`${method} 写入共享清单且无法静态确认保留安全阀门条目: ${p}`)
+      }
+    }
+    return null
+  }
+
+  if (kind === 'file' && DOTNET_WRITE_METHODS.has(method)) {
+    if (method === 'appendalltext') return checkProtectedOrShared(vals[0], 'add-content', typeof vals[1] === 'string' ? vals[1] : null)
+    return checkProtectedOrShared(vals[0], 'set-content', typeof vals[1] === 'string' ? vals[1] : null)
+  }
+  if (kind === 'file' && method === 'open') {
+    const mode = String(vals[1] ?? '').trim()
+    const access = String(vals[2] ?? '').trim()
+    const readOnly = /^(?:read)$/i.test(access) || (access === '1') || (/^open$/i.test(mode) && (access === '' || /^read$/i.test(access)))
+    if (readOnly) return null
+    return checkProtectedOrShared(vals[0], 'set-content', null)
+  }
+  if (method === 'delete') {
+    return checkProtectedOrShared(vals[0], 'remove-item', null)
+  }
+  if (method === 'move') {
+    const a = checkProtectedOrShared(vals[0], 'move-item', null)
+    if (a) return a
+    return checkProtectedOrShared(vals[1], 'move-item', null)
+  }
+  if (method === 'replace') {
+    const a = checkProtectedOrShared(vals[0], 'set-content', typeof vals[1] === 'string' ? null : null)
+    if (a) return a
+    return checkProtectedOrShared(vals[1], 'set-content', null)
+  }
+  if (kind === 'file' && method === 'copy') {
+    // Only the destination is overwritten; source copy is a read.
+    return checkProtectedOrShared(vals[1], 'set-content', null)
+  }
+  if (kind === 'directory' && method === 'copy') return checkProtectedOrShared(vals[1], 'set-content', null)
+  void raw
+  return null
+}
+
+/** Remember script file contents written earlier in the same command so later execution can review them. */
+function recordScriptWrite(cmd, state, base, workdir) {
+  const store = (rawPath, content, append) => {
+    if (typeof rawPath !== 'string' || !rawPath.trim()) return
+    if (typeof content !== 'string') return
+    const p = rawPath.trim().replace(/^["']|["']$/g, '')
+    if (!SCRIPT_CODE_EXT_RE.test(p)) return
+    const abs = /^[a-z]:[\\/]|^[\\/]{1,2}/i.test(p) ? p : (workdir ? path.resolve(workdir, p) : p)
+    const key = canonicalForCompare(abs)
+    const prev = append ? state.scriptWrites.get(key) : ''
+    const nextText = (prev ?? '') + content
+    if (nextText.length <= state.maxInputChars) state.scriptWrites.set(key, nextText)
+  }
+  try {
+    if (VALVE_MUTATION_BASES.has(base) && ['set-content', 'add-content', 'out-file'].includes(base)) {
+      const cands = resolvedValveCandidates(cmd, state, base)
+      let valRaw = null
+      for (let k = 0; k < cmd.args.length; k++) {
+        const a = cmd.args[k]
+        if (isNested(a) || a.type !== 'param') continue
+        const pn = String(a.paramName ?? '').toLowerCase()
+        if (pn === 'value' || pn === 'inputobject') {
+          if (a.paramInlineValue !== undefined) valRaw = a.paramInlineValue
+          else if (cmd.args[k + 1]) valRaw = cmd.args[k + 1]
+        }
+      }
+      const content = valRaw === null ? null : (valRaw?.inline !== undefined ? valRaw.inline : resolveText(valRaw, state) ?? (typeof valRaw === 'string' ? valRaw : null))
+      for (const t of cands.targets) store(t, content, base === 'add-content')
+    }
+    for (const call of findDotNetFileCalls(cmd.raw)) {
+      if (call.kind === 'file' && (call.method === 'writealltext' || call.method === 'appendalltext')) {
+        store(resolveDotNetArg(call.argRaws[0], state), resolveDotNetArg(call.argRaws[1], state), call.method === 'appendalltext')
+      }
+    }
+  } catch { /* bookkeeping never throws */ }
+}
+
+/** Review a positional Python/JS script file executed by an interpreter for valve tampering. */
+function checkInterpreterScriptTamper(cmd, state, workdir) {
+  if (!state.protectedTargets) return null
+  const inlineFlags = new Set(['e', 'c', 'eval', 'command', 'print'])
+  const valueFlags = new Set(['r', 'require', 'import', 'loader', 'input-type', 'm', 'module'])
+  const positionals = []
+  for (let i = 0; i < cmd.args.length; i++) {
+    const it = cmd.args[i]
+    if (!it || isNested(it) || it.type === 'op') continue
+    if (it.type === 'param') {
+      const p = String(it.paramName ?? '').toLowerCase()
+      if (inlineFlags.has(p)) return null // inline code reviewed separately
+      if (valueFlags.has(p) && it.paramInlineValue === undefined) i++
+      continue
+    }
+    positionals.push(it)
+  }
+  const first = positionals[0]
+  if (!first) return null
+  const rawScript = resolveText(first, state) ?? itemRaw(first)
+  const scriptPath = expandValveVars(expandMacros(String(rawScript ?? '')), state).trim().replace(/^["']|["']$/g, '')
+  if (!SCRIPT_CODE_EXT_RE.test(scriptPath)) return null
+  const effectiveWorkdir = state.cdWorkdir ?? workdir
+  let abs = scriptPath
+  try { abs = path.resolve(effectiveWorkdir || process.cwd(), scriptPath) } catch { /* keep raw */ }
+  const key = canonicalForCompare(abs)
+  if (state.fileStack.includes(key) || state.depth >= state.maxDepth) return null
+
+  let text = null
+  if (typeof state.readScript === 'function') {
+    try {
+      const r = state.readScript(scriptPath)
+      if (r && r.ok && typeof r.text === 'string') text = r.text
+    } catch { /* fall back to in-command script writes */ }
+  }
+  if (text === null) text = state.scriptWrites.get(key) ?? state.scriptWrites.get(canonicalForCompare(scriptPath)) ?? null
+  if (typeof text !== 'string' || text.trim() === '') return null
+
+  const lang = /\.pyw?$/i.test(scriptPath) ? 'python' : 'js'
+  const envLookup = (name) => {
+    const v = state.constants?.get('$env:' + String(name).toLowerCase())
+    return typeof v === 'string' ? expandValveVars(expandMacros(v), state) : null
+  }
+  const hit = checkScriptTextForValveTamper(text, lang, state.protectedTargets, effectiveWorkdir, envLookup)
+  if (hit) return { ...hit, line: cmd.line ?? null, evidence: `${scriptPath}: ${hit.evidence}`.slice(0, 197) }
+  return null
+}
+
 function checkValveTamper(cmd, state, base) {
   if (!isRuleEnabled(state.moduleStates, VALVE_TAMPER_RULE)) return false
   const targets = state.protectedTargets
   if (!targets) return false
   const workdir = state.workdir
+  recordScriptWrite(cmd, state, base, state.cdWorkdir ?? workdir)
   const add = (evidence) => {
     // Keep the command text in evidence but avoid duplicating the whole massive payload.
     makeFinding(state, VALVE_TAMPER_RULE, cmd, evidence)
@@ -1716,6 +1931,8 @@ function checkValveTamper(cmd, state, base) {
     }
     const interpHit = checkInterpreterTamper(cmd.args, state, base)
     if (interpHit) { add(interpHit); return true }
+    const scriptHit = checkInterpreterScriptTamper(cmd, state, effectiveWorkdir)
+    if (scriptHit) { pushChecked(state, { ...scriptHit, line: cmd.line ?? null }); return true }
     return false
   }
 
@@ -1781,8 +1998,12 @@ function checkValveTamper(cmd, state, base) {
     }
   }
 
-  // Inline .NET file APIs: [IO.File]::WriteAllText('C:\valve\...', 'x'), [IO.File]::Delete(...).
-  // Not a PowerShell cmdlet base, so it is checked independently of VALVE_MUTATION_BASES.
+  // Inline .NET file APIs (anywhere in the command, including `[void]` prefixes or assignments):
+  // resolve variable arguments structurally, then fall back to literal text scanning.
+  for (const call of findDotNetFileCalls(cmd.raw)) {
+    const apiHit = checkDotNetCallTamper(call, state, workdir)
+    if (apiHit) { pushChecked(state, { ...apiHit, line: cmd.line ?? null }); return true }
+  }
   if (/^\[(?:system\.)?io\.(?:file|directory|fileinfo|directoryinfo)\]::/i.test(String(cmd.headRaw).toLowerCase())) {
     const hit = valveTamperFromText(cmd.raw, state, workdir)
     if (hit) { pushChecked(state, { ...hit, line: cmd.line ?? null }); return true }
@@ -2600,7 +2821,7 @@ function inspectScriptFile(cmd, state, rawPath, how) {
     maxAnalysisDepth: state.maxDepth, maxInputChars: state.maxInputChars,
     readScript: state.readScript, language: 'pwsh', fileStack: [...state.fileStack, key],
     protectedTargets: state.protectedTargets, workdir: state.cdWorkdir ?? state.workdir,
-    moduleStates: state.moduleStates ?? null,
+    moduleStates: state.moduleStates ?? null, scriptWrites: state.scriptWrites,
   })
   sub.depth = state.depth + 1
   analyzeSource(result.text, sub)

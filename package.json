@@ -1,6 +1,6 @@
 {
   "name": "dsh-windows-powershell-safety-valve",
-  "version": "0.8.1",
+  "version": "0.8.2",
   "description": "PowerShell danger review, conservative automatic repair and failure-time diagnostics for common Windows PowerShell 5.1 incompatibilities; notes return with the same execution result.",
   "repository": {
     "type": "git",

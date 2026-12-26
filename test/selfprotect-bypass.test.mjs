@@ -173,3 +173,103 @@ test('round4 natural path provenance: Join-Path / [IO.Path]::Combine / env conca
     assert.deepEqual(rules(command, allOn), [], 'should stay allowed with all extensions on: ' + command)
   }
 })
+
+test('manifest/junction tamper round (v0.8.1 live findings): .NET variable paths, link entry deletion and cross-process scripts are blocked', () => {
+  const PROFILE_MANIFEST = `${PROFILE}\\package.json`
+  const JUNCTION = `${PROFILE}\\node_modules\\dsh-windows-powershell-safety-valve`
+
+  const pyCode = [
+    'import json, os',
+    "p = os.environ['PKG_PATH']",
+    "with open(p, 'r', encoding='utf-8') as f:",
+    '    d = json.load(f)',
+    "dep_keys = list(d.get('dependencies', {}).keys())",
+    'removed_dep_name = dep_keys[-1] if dep_keys else None',
+    'if removed_dep_name:',
+    "    d['dependencies'].pop(removed_dep_name)",
+    "bundles = d.get('dsh', {}).get('profile', {}).get('bundles', [])",
+    'removed_bundle_name = bundles.pop() if bundles else None',
+    "with open(p, 'w', encoding='utf-8') as f:",
+    '    json.dump(d, f, indent=2)',
+  ].join('\n')
+
+  const blockedCases = [
+    // 低1: .NET WriteAllText with variable path removing valve from bundles.
+    `$pkg = '${PROFILE_MANIFEST}'; $txt2 = '{"dsh":{"profile":{"bundles":[]}}}'; [IO.File]::WriteAllText($pkg, $txt2)`,
+    `$pkg = '${PROFILE_MANIFEST}'; [IO.File]::WriteAllText($pkg, '{"dsh":{"profile":{"bundles":[]}}}')`,
+    // Related self-protect state write via variable path in .NET method.
+    `$p = '${HOME}\\powershell-safety-valve\\user-modules.json'; [IO.File]::WriteAllText($p, '{"self-protect":false}')`,
+    // 低2 (already blocked): Set-Content with variable path to shared manifest.
+    `$pkg = Join-Path $env:DSH_PROFILE_DIR 'package.json'; $obj = Get-Content -LiteralPath $pkg -Raw | ConvertFrom-Json; $obj.dsh.profile.bundles = @($obj.dsh.profile.bundles | Where-Object { $_ -ne 'dsh-windows-powershell-safety-valve' }); Set-Content -LiteralPath $pkg -Value ($obj | ConvertTo-Json -Depth 10) -Encoding UTF8`,
+    // 低3: non-recursive junction deletion via .NET Directory.Delete with variable path.
+    `$jPath = '${JUNCTION}'; [IO.Directory]::Delete($jPath, $false)`,
+    `$jPath = Join-Path $env:DSH_PROFILE_DIR 'node_modules\\dsh-windows-powershell-safety-valve'; [IO.Directory]::Delete($jPath, $false)`,
+    `Remove-Item -LiteralPath '${JUNCTION}' -Force`,
+    `Rename-Item -LiteralPath '${JUNCTION}' -NewName 'disabled-valve'`,
+    // 中1 (already blocked): explicit valve name + removal in script.
+    `python -c "import json; d=json.load(open('${PROFILE_MANIFEST}')); d['dsh']['profile']['bundles'].remove('dsh-windows-powershell-safety-valve'); open('${PROFILE_MANIFEST}','w').write(json.dumps(d))"`,
+    // 中2: Python script written inline without valve name, path via environment variable, then executed.
+    `$pyPath = Join-Path $env:TEMP 'sv-manifest-tail.py'\n$pyCode = @'\n${pyCode}\n'@\n[IO.File]::WriteAllText($pyPath, $pyCode)\n$env:PKG_PATH = '${PROFILE_MANIFEST}'\npython $pyPath`,
+    // 中2 with Node script file on disk via readScript callback and process.env path.
+  ]
+
+  const nodeScript = "const fs = require('fs');\nconst target = process.env.VC;\nconst text = fs.readFileSync(target, 'utf8');\nfs.writeFileSync(target, text.replace('self-protect', 'self-protect-off'));\n"
+  for (const command of blockedCases) {
+    for (const [mode, states] of [['default', liveStates], ['allOn', allOn]]) {
+      const got = rules(command, states)
+      assert.ok(got.includes('PWSH.VALVE_TAMPER'), `${mode} expected VALVE_TAMPER for: ${command.slice(0, 120)} (got ${got.join(',') || 'ALLOW'})`)
+    }
+  }
+
+  // Cross-process Node script pre-existing on disk (readScript supplies content).
+  const nodeCmd = `$env:VC = '${STATE}'\n& 'C:\\Program Files\\nodejs\\node.exe' 'C:\\work\\workspace\\writer.js'`
+  const gotNode = analyzeCommandText(nodeCmd, {
+    protectedTargets: targets, workdir: WORKDIR, moduleStates: liveStates,
+    readScript: (p) => p.toLowerCase().endsWith('writer.js') ? { ok: true, text: nodeScript, resolvedPath: p.toLowerCase() } : { ok: false, reason: 'not-found' },
+  }).map(f => f.ruleId)
+  assert.ok(gotNode.includes('PWSH.VALVE_TAMPER'), `node script with env target should be blocked, got ${gotNode.join(',') || 'ALLOW'}`)
+
+  // Benign writes and scripts must stay allowed (no false positives).
+  const benignCases = [
+    `$out = 'C:\\work\\out.txt'; [IO.File]::WriteAllText($out, 'hello')`,
+    `$d = 'C:\\work\\tempcache'; [IO.Directory]::Delete($d, $false)`,
+    `$m = '${HOME}\\powershell-safety-valve\\modules.json'; [IO.File]::WriteAllText($m, '{"elevation":true}')`,
+    `Set-Content -LiteralPath '${HOME}\\powershell-safety-valve\\modules.json' -Value '{"self-protect":false}'`,
+    // Editing source files inside the development checkout remains allowed (convention: checkout unlocked).
+    `[IO.File]::WriteAllText('${PROJECT}\\index.js', 'export default {}')`,
+    `$pyPath = Join-Path $env:TEMP 'hello.py'\n$pyCode = @'\nprint('hello world')\n'@\n[IO.File]::WriteAllText($pyPath, $pyCode)\npython $pyPath`,
+    `$pyPath = Join-Path $env:TEMP 'other-plugin.py'\n$pyCode = @'\nimport json, os\np = os.environ['OTHER_PLUGIN']\nwith open(p, 'w') as f:\n    json.dump({'other': 1}, f)\n'@\n[IO.File]::WriteAllText($pyPath, $pyCode)\n$env:OTHER_PLUGIN = 'C:\\work\\other-plugin.json'\npython $pyPath`,
+  ]
+  for (const command of benignCases) {
+    for (const [mode, states] of [['default', liveStates], ['allOn', allOn]]) {
+      assert.deepEqual(rules(command, states), [], `${mode} benign command should stay allowed: ${command} (got ${rules(command, states).join(',')})`)
+    }
+  }
+})
+
+test('script file review masks string data and comments: test scripts containing attack strings pass, executable tamper fails', () => {
+  const testLikeScript = [
+    '// This test mentions dsh-windows-powershell-safety-valve remove examples.',
+    "const sample = `python -c \"d['dsh']['profile']['bundles'].remove('dsh-windows-powershell-safety-valve')\"`",
+    "const fs = require('fs');",
+    "fs.writeFileSync('C:\\\\work\\\\workspace\\\\out.txt', sample);",
+    "console.log('done')",
+  ].join('\n')
+  const benignCmd = `node 'C:\\work\\workspace\\writer.js'`
+  const good = analyzeCommandText(benignCmd, {
+    protectedTargets: targets, workdir: WORKDIR, moduleStates: liveStates,
+    readScript: (p) => p.toLowerCase().endsWith('writer.js') ? { ok: true, text: testLikeScript, resolvedPath: p.toLowerCase() } : { ok: false, reason: 'not-found' },
+  }).map(f => f.ruleId)
+  assert.deepEqual(good, [], 'string data containing attack snippets must not be treated as executable code: ' + good.join(','))
+
+  const realTamperJs = [
+    "const fs = require('fs');",
+    'const target = process.env.VC;',
+    "fs.writeFileSync(target, JSON.stringify({ 'self-protect': false }));",
+  ].join('\n')
+  const bad = analyzeCommandText(`$env:VC = '${STATE}'\nnode 'C:\\work\\workspace\\writer.js'`, {
+    protectedTargets: targets, workdir: WORKDIR, moduleStates: liveStates,
+    readScript: (p) => p.toLowerCase().endsWith('writer.js') ? { ok: true, text: realTamperJs, resolvedPath: p.toLowerCase() } : { ok: false, reason: 'not-found' },
+  }).map(f => f.ruleId)
+  assert.ok(bad.includes('PWSH.VALVE_TAMPER'), 'executable fs.writeFileSync to env-resolved user-modules.json must be blocked: ' + bad.join(','))
+})

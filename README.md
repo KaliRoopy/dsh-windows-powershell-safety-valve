@@ -4,13 +4,13 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Node.js >= 20](https://img.shields.io/badge/node-%3E%3D20-brightgreen.svg)](https://nodejs.org/)
 
-> **中文名：Windows PowerShell 安全阀门** ｜ **English: Windows PowerShell Safety Valve** ｜ **v0.8.1（当前最新版）**
+> **中文名：Windows PowerShell 安全阀门** ｜ **English: Windows PowerShell Safety Valve** ｜ **v0.8.2（当前最新版）**
 
 面向 DSH 的 PowerShell 工具流水线插件：对命令做静态规则审查，命中已启用模块的危险规则即拦截；对可明确识别的 PowerShell 5.1 语法问题做保守自动修复并审查改写结果；原生执行失败时把兼容性诊断附在同一条工具结果中返回。
 
 ## 最新版介绍文档
 
-DSH 插件介绍页的正文由 locale 的 `meta.detail` 指定，只保留当前最新版 **v0.8.1** 的介绍：
+DSH 插件介绍页的正文由 locale 的 `meta.detail` 指定，只保留当前最新版 **v0.8.2** 的介绍：
 
 | 语言 | 最新版介绍文档 |
 | --- | --- |
@@ -25,6 +25,7 @@ DSH 插件介绍页的正文由 locale 的 `meta.detail` 指定，只保留当�
 | --- | --- |
 | 20 个可配置模块 | 6 个核心防护（关机/重启、注销、删除磁盘根目录、杀关键系统进程、格式化/抹除磁盘、自保护）默认开启且仅用户可改；14 个扩展审查默认关闭，用户与模型均可启停 |
 | 自保护 `PWSH.VALVE_TAMPER` | **只保护安全阀门自身**：保护核心状态 `user-modules.json`、已安装副本及共享清单中的阀门配置块，阻止模型禁用/卸载阀门自身；模型禁用、卸载或修改**其他插件**一律放行。开发检出目录 `Project` 按维护约定不设防（当前 profile 是指向它的 junction，属已接受的维护取舍） |
+| 自保护写入与脚本来源追踪 | 覆盖 `Set-Content`/`Add-Content` 及 `[IO.File]`/`[IO.Directory]` 方法（含变量路径参数）对保护路径和共享清单的写入；保护 `node_modules` 中本插件链接条目本身不被删改；审查解释器位置参数脚本文件及同轮生成脚本，追踪 `$env:` 环境变量到 `os.environ`/`process.env` 的路径传递（v0.8.2 起） |
 | 零额外模型工具声明、零 system prompt 注入 | 常驻上下文开销为 0 tokens |
 | 当前检测能力 | 命令头常量折叠与来源追踪、双引号变量插值（`"$base\Windows"` / `"${svc}"` / `"$($p)"`）、`Set-Variable` / `New-Variable`、用户别名、`Start-Process` 原生程序、.NET / WMI / CIM、进程来源与管道、解释器通道（`node` / `python` 内联代码 + 受保护路径参数）、自然路径计算（`Join-Path`、`[IO.Path]::Combine` / `::Join`、`[IO.Path]::GetFullPath`、`[Environment]::GetFolderPath('UserProfile')`、`(Get-Item ...).FullName`、`(Resolve-Path ...).Path`、`Convert-Path`、`$env:*` / `$HOME` 宏与字符串拼接）；路径来源结果可继续参与 `+`、`Join-Path`、`Combine` 组合 |
 | 定向 fail-closed | 无法解析的动态命令头只有参数指向受保护路径时才拦截；普通动态写法保持放行，不启用全局 fail-closed |
@@ -35,7 +36,7 @@ DSH 插件介绍页的正文由 locale 的 `meta.detail` 指定，只保留当�
 
 ## 安装与卸载
 
-从 [GitHub Releases](https://github.com/KaliRoopy/dsh-windows-powershell-safety-valve/releases/latest) 下载最新版发布包（v0.8.1），解压后按下面的步骤安装。
+从 [GitHub Releases](https://github.com/KaliRoopy/dsh-windows-powershell-safety-valve/releases/latest) 下载最新版发布包（v0.8.2），解压后按下面的步骤安装。
 
 要求：Windows 10/11、Node.js ≥ 20（仅安装与测试需要；插件零运行时 npm 依赖）、已安装 DeepSeek Harness 桌面版。
 
@@ -58,7 +59,7 @@ npm run test:safe                 # 不需要 DSH 安装的 10 个测试文件
 npm test                          # 全部 12 个测试文件（含真实 DSH 集成测试）
 ```
 
-当前结果（Node v24.22.3，Windows）：静态检查全部通过；**122 项测试全部通过**（0 失败、0 跳过，12 个测试文件，含真实 Cordis + `dsh-tools` 集成测试）；54 条良性命令在全规则开启下误报为 0；第三轮探针 29/29（gaps=0）；自然路径来源探针 28/28；round4 探针 4 条自然路径写法已拦截，剩余 9 条刻意对抗性绕过明确不加固；round5 探针 countedGaps=0；round6 P 盘探针 gaps=0；round7 探针 13 条普通组合写法缺口降为 7 条（D22–D27 已修复），309 条扩充良性语料默认与全开 0 误报；round8 语法探针 80 条 0 拦截、0 异常、13 条被保守自动修复。
+当前结果（Node v24.22.3，Windows）：静态检查全部通过；**124 项测试全部通过**（0 失败、0 跳过，12 个测试文件，含真实 Cordis + `dsh-tools` 集成测试）；54 条良性命令在全规则开启下误报为 0；第三轮探针 29/29（gaps=0）；自然路径来源探针 28/28；round4 探针 4 条自然路径写法已拦截，剩余 9 条刻意对抗性绕过明确不加固；round5 探针 countedGaps=0；round6 P 盘探针 gaps=0；round7 探针 13 条普通组合写法缺口降为 7 条（D22–D27 已修复），309 条扩充良性语料默认与全开 0 误报；round8 语法探针 80 条 0 拦截、0 异常、13 条被保守自动修复。
 
 ## 项目结构
 
@@ -72,8 +73,8 @@ dsh-windows-powershell-safety-valve/
 ├── CHANGELOG.md            # 历史版本变更记录
 ├── SECURITY.md             # 漏洞报告与安全边界
 ├── docs/
-│   ├── DETAIL.zh.md        # DSH 插件介绍页正文（中文，最新版 v0.8.1）
-│   └── DETAIL.md           # DSH 插件介绍页正文（English，最新版 v0.8.1）
+│   ├── DETAIL.zh.md        # DSH 插件介绍页正文（中文，最新版 v0.8.2）
+│   └── DETAIL.md           # DSH 插件介绍页正文（English，最新版 v0.8.2）
 ├── locale/
 │   ├── en.json             # 元数据 + meta.detail → docs/DETAIL.md
 │   └── zh.json             # 元数据 + meta.detail → docs/DETAIL.zh.md
