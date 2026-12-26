@@ -1,0 +1,16 @@
+# dsh-windows-powershell-safety-valve bundle patch
+# 中文名: Windows PowerShell 安全阀门 / English: Windows PowerShell Safety Valve
+#
+# The row is added to the host plane of every profile that selects this bundle.
+# Default mode is dangerous-only: only calls that match a danger rule are denied.
+# Switch to block-all by overriding this row's config in the profile's own
+# cordis.patch.yml:
+#
+#   - id: powershell-safety-valve
+#     config:
+#       mode: block-all
+- insert:
+    - id: powershell-safety-valve
+      name: dsh-windows-powershell-safety-valve
+      config:
+        mode: dangerous-only

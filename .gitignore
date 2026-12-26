@@ -1,0 +1,17 @@
+# dependencies
+node_modules/
+
+# test-only extraction of DSH runtime libs from the installed app (regenerated on demand)
+test/.runtime/
+
+# profile manifest backups created by scripts/install.mjs
+*.bak-*
+*.tmp-*
+
+# logs and OS / editor artifacts
+*.log
+npm-debug.log*
+Thumbs.db
+.DS_Store
+.idea/
+.vscode/

@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test on windows-latest (Node ${{ matrix.node }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [20.x, 22.x, 24.x]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+
+      # The plugin has zero runtime dependencies, so no install step is required.
+      - name: Static syntax and JSON check
+        run: node scripts/static-check.mjs
+
+      - name: Benign command false-positive check
+        run: node scripts/benign-check.mjs
+
+      - name: Unit and module tests (no DSH install needed)
+        run: node --test test/analyzer.test.mjs test/guard.test.mjs test/self-protect.test.mjs test/modules.test.mjs test/install.test.mjs
+
+      - name: Full test suite (integration test auto-skips when DSH is not installed)
+        run: npm test

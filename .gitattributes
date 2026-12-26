@@ -1,0 +1,3 @@
+# Keep text files normalized to LF in the repository and in working trees, so installer
+# idempotency and other byte-level comparisons behave identically on Windows and Linux/macOS.
+* text=auto eol=lf

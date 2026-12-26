@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Windows PowerShell 安全阀门",
+    "description": "PowerShell 命令先经词法/规则静态审查，命中风险即拦截。对可明确识别的 PowerShell 5.1 语法问题先做保守转译，再审查改写结果；修复摘要与执行结果同轮返回。20 项防护覆盖系统操作、执行链、自启动、凭据、安全设置、日志与插件自保护。",
+    "detail": "docs/DETAIL.zh.md"
+  }
+}

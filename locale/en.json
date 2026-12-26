@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Windows PowerShell Safety Valve",
+    "description": "PowerShell commands receive lexical and rule-based static review; matching risks are blocked. Clearly recognized PowerShell 5.1 syntax issues are conservatively translated first, then the rewritten command is reviewed. Repair notes return with the execution result. 20 protection modules cover system operations, execution chains, persistence, credentials, security settings, logs, and plugin self-protection.",
+    "detail": "docs/DETAIL.md"
+  }
+}
