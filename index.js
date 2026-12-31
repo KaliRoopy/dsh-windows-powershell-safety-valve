@@ -19,10 +19,10 @@ import { fileURLToPath } from 'node:url'
 import { normalizeConfig, Config } from './src/config.js'
 import {
   analyzeCommandText, extractTarget, dangerousVerdict, blockAllVerdict, scanPtcProgram,
-  isReviewedTool, verdictInfo, PTC_TOOL,
+  isReviewedTool, verdictInfo, PTC_TOOL, shellLanguage,
 } from './src/decision.js'
 import {
-  buildValveTargets, checkPluginManagerCall, checkFileToolCall, scanValveTamperText,
+  buildValveTargets, checkPluginManagerCall, checkFileToolCall,
   canonicalForCompare,
 } from './src/self-protect.js'
 import { createModuleStore } from './src/module-store.js'
@@ -142,26 +142,18 @@ export function apply(ctx, rawConfig) {
       }
 
       // ---- dangerous-only mode ----
-      if (toolName === 'bash') {
-        // bash is out of scope for the general PowerShell rules, but NOT for self-protection:
-        // deleting / overwriting the valve or uninstalling it is denied even from bash.
-        const extracted = extractTarget(toolName, args)
-        if (selfProtectOn && extracted.kind === 'command' && typeof extracted.text === 'string') {
-          const hit = scanValveTamperText(extracted.text, valveTargets, workdir)
-          if (hit) return dangerousVerdict(toolName, [hit], extracted.text, config.mode)
-        }
-        return null
-      }
-
-      if (toolName === 'pwsh') {
+      // `pwsh` and `bash` share the same reviewed rule set; the command is analyzed with the
+      // analyzer language for that tool and only the reported language-specific details differ.
+      if (toolName === 'pwsh' || toolName === 'bash') {
         const extracted = extractTarget(toolName, args)
         if (extracted.kind !== 'command' || typeof extracted.text !== 'string') {
           return dangerousVerdict(toolName, [{
             ruleId: 'PWSH.UNPARSEABLE', severity: 'high', category: 'unverified', title: '命令参数缺失或类型异常',
-            description: '', evidence: `pwsh 调用的 command 不是字符串（实际类型 ${typeof extracted.text}）`, line: null,
+            description: '', evidence: `${toolName} 调用的 command 不是字符串（实际类型 ${typeof extracted.text}）`, line: null,
           }])
         }
         const findings = analyzeCommandText(extracted.text, {
+          language: shellLanguage(toolName),
           readScript: (rawPath) => resolveAndReadScript(rawPath, workdir, config),
           maxInputChars: config.maxInputChars,
           maxAnalysisDepth: config.maxAnalysisDepth,

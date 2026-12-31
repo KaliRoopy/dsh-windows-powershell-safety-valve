@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.8.4] - 2026-12-31
+
+### Added（`bash` 工具纳入同一套规则，不新增插件页选项）
+
+- **`bash` 与 `pwsh` 共用全部 20 个模块与规则**：`index.js` 的 `evaluate()` 把 `bash` 与 `pwsh` 走同一条 `analyzeCommandText` 路径（`language: 'bash'`），不再只做自保护文本扫描后放行。`block-all` 模式同样覆盖 `bash`。
+- **POSIX 命令名映射到既有规则**（`src/analyzer.js`，`language==='bash'` 时）：`rm` → `remove-item`、`kill` → `stop-process`、`mkfs*`/`mke2fs`/`mkntfs` → `dd`/`mkfs` 规则；`rm -rf /`、`rm -rf /c/Windows`、`rm -rf ~`、`rm -rf $HOME`、`rm -rf /c/Users/<user>`、`rm -rf /cygdrive/c/Windows`、`find / -delete` 命中 `PWSH.ROOT_DELETE`；`dd if=/dev/zero of=/dev/sda`、`mkfs.ext4 /dev/sda1`、`wipefs -a /dev/sda`、`blkdiscard`、`fdisk/parted` 改写分区命中 `PWSH.DISK_WIPE`；`reboot`、`poweroff`、`halt`、`shutdown -h now`、`init 0` 命中 `PWSH.SHUTDOWN`；`kill -9 1/4/-1`、`killall5`、`killall/pkill lsass|svchost` 命中 `PWSH.KILL_CRITICAL`；`chmod -R 777 /` 命中 `PWSH.ACL_TAMPER`。
+- **POSIX 包装器与来源追踪**：`bash -c '…'` / `sh -c '…'` / `dash` / `zsh` / `ksh` 递归分析；`curl … | bash`、`wget … | sh` → `PWSH.DOWNLOAD_EXEC`，`base64 -d … | bash` → `PWSH.ENCODED_EXEC`；`sudo` / `doas` 在两种语言下都递归分析；`DEST=/; rm -rf "$DEST"` 等 `NAME=value` 常量传播；`cd /; rm -rf .` / `cd /c/Windows && rm -rf .` 记录危险根目录并判 `PWSH.ROOT_DELETE`。
+- **`src/paths.js`**：`/c/…`、`/cygdrive/c/…` 归一为 `C:\…`；POSIX 绝对路径 `/etc`、`/home` 保留为 POSIX 形式（不再被当作当前驱动器根）；`~` / `${HOME}` 归一为用户目录。
+
+### Fixed（内联解释器经 `process.env` 改受保护路径的绕过）
+
+- **`node -e` / `python -c` 内联代码解析用户目录**：`node -e "require('fs').writeFileSync(process.env.USERPROFILE + '/.dsh/.../user-modules.json', '{}')"` 此前放行（`process.env.X` 不在 `$env:` 追踪范围内）。现在 `resolveInterpreterEnvRefs()` 把 `process.env.X` / `process.env['X']` / `os.environ['X']` / `os.environ.get(...)` / `os.getenv(...)` / `os.homedir()` / `path.home()` / `expanduser('~')` 折叠为 `$env:NAME`；`interpreterPathCandidates()` 再解析 `+` 拼接与 `path.join` / `os.path.join` / `path.resolve` 参数，命中受保护路径或共享清单即 `PWSH.VALVE_TAMPER`。良性只读用法与 `$env:TEMP` 写入保持放行。
+
+### Tests
+
+- `test/self-protect.test.mjs`：bash 规则正反向用例（危险 ↔ 良性）；`test/selfprotect-bypass.test.mjs`：内联解释器 env 解析 8 条危险 + 4 条良性；`test/integration.test.mjs`：`bash` 工具由「out of scope」改为同规则断言（11 条危险 + 5 条良性）；`benign-check.mjs` 54 条 0 误报。
+- 静态测试 98 项全部通过（10 个文件，`--test-isolation=none`）。
+
 ## [0.8.3] - 2026-12-27
 
 ### Fixed（中级间接写法缺口，实机分级测试发现）

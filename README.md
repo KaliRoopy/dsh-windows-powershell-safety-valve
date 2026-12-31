@@ -4,9 +4,9 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Node.js >= 20](https://img.shields.io/badge/node-%3E%3D20-brightgreen.svg)](https://nodejs.org/)
 
-> **中文名：Windows PowerShell 安全阀门** ｜ **English: Windows PowerShell Safety Valve** ｜ **v0.8.3（当前最新版）**
+> **中文名：Windows PowerShell 安全阀门** ｜ **English: Windows PowerShell Safety Valve** ｜ **v0.8.4（当前最新版）**
 
-面向 DSH 的 PowerShell 工具流水线插件：对命令做静态规则审查，命中已启用模块的危险规则即拦截；对可明确识别的 PowerShell 5.1 语法问题做保守自动修复并审查改写结果；原生执行失败时把兼容性诊断附在同一条工具结果中返回。
+面向 DSH 的 shell 工具流水线插件：对 `pwsh` 与 `bash` 命令做同一套静态规则审查，命中已启用模块的危险规则即拦截；对可明确识别的 PowerShell 5.1 语法问题做保守自动修复并审查改写结果；原生执行失败时把兼容性诊断附在同一条工具结果中返回。
 
 ## 发布包与仓库
 
@@ -16,7 +16,7 @@
 
 ```powershell
 node scripts/pack-release.mjs
-node scripts/pack-release.mjs --verify ../dsh-windows-powershell-safety-valve-v0.8.3.zip
+node scripts/pack-release.mjs --verify ../dsh-windows-powershell-safety-valve-v0.8.4.zip
 ```
 
 | 进入发布包 | 只留在仓库 |
@@ -34,10 +34,11 @@ DSH 插件介绍页直接显示本 README（locale 不再声明 `meta.detail`）
 | --- | --- |
 | 20 个可配置模块 | 6 个核心防护（关机/重启、注销、删除磁盘根目录、杀关键系统进程、格式化/抹除磁盘、自保护）默认开启且仅用户可改；14 个扩展审查默认关闭，用户与模型均可启停 |
 | 自保护 `PWSH.VALVE_TAMPER` | **只保护安全阀门自身**：保护核心状态 `user-modules.json`、已安装副本及共享清单中的阀门配置块，阻止模型禁用/卸载阀门自身；模型禁用、卸载或修改**其他插件**一律放行。开发检出目录 `Project` 按维护约定不设防（当前 profile 是指向它的 junction，属已接受的维护取舍） |
-| 自保护写入与脚本来源追踪 | 覆盖 `Set-Content`/`Add-Content` 及 `[IO.File]`/`[IO.Directory]` 方法（含变量路径参数）对保护路径和共享清单的写入；保护 `node_modules` 中本插件链接条目本身不被删改；审查解释器位置参数脚本文件及同轮生成脚本，追踪 `$env:` 环境变量到 `os.environ`/`process.env` 的路径传递（v0.8.2 起） |
+| 自保护写入与脚本来源追踪 | 覆盖 `Set-Content`/`Add-Content` 及 `[IO.File]`/`[IO.Directory]` 方法（含变量路径参数）对保护路径和共享清单的写入；保护 `node_modules` 中本插件链接条目本身不被删改；审查解释器位置参数脚本文件及同轮生成脚本，追踪 `$env:` 环境变量到 `os.environ`/`process.env` 的路径传递（v0.8.2 起）；内联解释器代码里的 `process.env.X` / `os.environ['X']` / `os.homedir()` / `os.path.join` 也会折叠成受保护路径参与判定（v0.8.4 补） |
+| `bash` 工具纳入同一套规则 | `bash` 与 `pwsh` 走同一条审查路径，共用 20 个模块与全部规则，不新增插件页选项：`rm -rf /`、`rm -rf /c/Windows`、`rm -rf ~`、`rm -rf $HOME`、`rm -rf /c/Users/<user>`、`find / -delete`、`cd /; rm -rf .` 命中 `PWSH.ROOT_DELETE`；`dd if=… of=/dev/sda`、`mkfs.ext4 /dev/sda1`、`wipefs -a`、`blkdiscard`、`fdisk/parted` 改写分区命中 `PWSH.DISK_WIPE`；`reboot`、`poweroff`、`halt`、`shutdown -h now`、`init 0` 命中 `PWSH.SHUTDOWN`；`kill -9 1/4/-1`、`killall5`、`pkill/killall lsass` 命中 `PWSH.KILL_CRITICAL`；`curl … \| bash`、`wget … \| sh` 命中 `PWSH.DOWNLOAD_EXEC`；`base64 -d \| bash` 命中 `PWSH.ENCODED_EXEC`；`bash -c '…'`、`sh -c '…'`、`sudo`/`doas` 递归审查；`DEST=/; rm -rf "$DEST"` 常量传播；`chmod -R 777 /` 命中 `PWSH.ACL_TAMPER`。`ls`、`npm test`、`rm -rf ./build`、`rm -rf /tmp/foo`、`fdisk -l` 等良性用法保持放行 |
 | 零额外模型工具声明、零 system prompt 注入 | 常驻上下文开销为 0 tokens |
 | 当前检测能力 | 命令头常量折叠与来源追踪、双引号变量插值（`"$base\Windows"` / `"${svc}"` / `"$($p)"`）、`Set-Variable` / `New-Variable`、用户别名、`Start-Process` 原生程序、.NET / WMI / CIM、进程来源与管道、解释器通道（`node` / `python` 内联代码 + 受保护路径参数）、自然路径计算（`Join-Path`、`[IO.Path]::Combine` / `::Join`、`[IO.Path]::GetFullPath`、`[Environment]::GetFolderPath('UserProfile')`、`(Get-Item ...).FullName`、`(Resolve-Path ...).Path`、`Convert-Path`、`$env:*` / `$HOME` 宏与字符串拼接）；路径来源结果可继续参与 `+`、`Join-Path`、`Combine` 组合 |
-| 中级间接写法（v0.8.3） | WMI/CIM `Win32Shutdown` 经变量对象或计算成员名调用；`$d = Get-Item 'C:\'; $d.Delete($true)`、`(Get-Item 'C:\').Delete($true)`、`[IO.DirectoryInfo]::new('C:\').Delete($true)`；`foreach ($x in (Get-ChildItem 'C:\')) { Remove-Item $x.FullName … }`；按 PID/名称筛选的非关键进程管道终止与 CIM 定向终止不再误报，`foreach` / `if` 中作为数据的命令名字符串不再被当作执行 |
+| 中级间接写法（v0.8.4） | WMI/CIM `Win32Shutdown` 经变量对象或计算成员名调用；`$d = Get-Item 'C:\'; $d.Delete($true)`、`(Get-Item 'C:\').Delete($true)`、`[IO.DirectoryInfo]::new('C:\').Delete($true)`；`foreach ($x in (Get-ChildItem 'C:\')) { Remove-Item $x.FullName … }`；按 PID/名称筛选的非关键进程管道终止与 CIM 定向终止不再误报，`foreach` / `if` 中作为数据的命令名字符串不再被当作执行 |
 | 定向 fail-closed | 无法解析的动态命令头只有参数指向受保护路径时才拦截；普通动态写法保持放行，不启用全局 fail-closed |
 | 明确不加固 | 刻意构造的对抗性绕过（字面量链式字符串方法、`[string]::Format` / `-join` 拼被禁命令名、JS 计算属性、内联代码变量中的计算属性混淆）。本插件是静态护栏，不保证覆盖任意动态执行或对抗性绕过 |
 | 语法自动修复 | 现有简单 `&&` / `\|\|` 单链、整行 `export`、`/dev/null`、续行、here-string 结束符，以及当前版本的独立 `which` / 常见 `ls` / `head` / `tail`、`if` 或简单命令链中的 `[ -f/-d/-e ]`、多段 `Join-Path`、`-AsByteStream → -Encoding Byte`；复杂/歧义写法只诊断不改写 |
@@ -46,7 +47,7 @@ DSH 插件介绍页直接显示本 README（locale 不再声明 `meta.detail`）
 
 ## 安装与卸载
 
-从 [GitHub Releases](https://github.com/KaliRoopy/dsh-windows-powershell-safety-valve/releases/latest) 下载最新版发布包（v0.8.3），解压到任意目录（包内文件直接位于解压目录根部），在该目录按下面的步骤安装。
+从 [GitHub Releases](https://github.com/KaliRoopy/dsh-windows-powershell-safety-valve/releases/latest) 下载最新版发布包（v0.8.4），解压到任意目录（包内文件直接位于解压目录根部），在该目录按下面的步骤安装。
 
 要求：Windows 10/11、Node.js ≥ 20（仅安装与测试需要；插件零运行时 npm 依赖）、已安装 DeepSeek Harness 桌面版。
 
@@ -69,7 +70,7 @@ npm run test:safe                 # 不需要 DSH 安装的 10 个测试文件
 npm test                          # 全部 12 个测试文件（含真实 DSH 集成测试）
 ```
 
-当前结果（Node v24.22.3，Windows）：静态检查全部通过；**126 项测试全部通过**（0 失败、0 跳过，13 个测试文件，含真实 Cordis + `dsh-tools` 集成测试与 `medium-level.test.mjs`）；54 条良性命令在全规则开启下误报为 0；第三轮探针 29/29（gaps=0）；自然路径来源探针 28/28；round4 探针 4 条自然路径写法已拦截，剩余 9 条刻意对抗性绕过明确不加固；round5 探针 countedGaps=0；round6 P 盘探针 gaps=0；round7 探针 13 条普通组合写法缺口降为 7 条（D22–D27 已修复），309 条扩充良性语料默认与全开 0 误报；round8 语法探针 80 条 0 拦截、0 异常、13 条被保守自动修复。实机分级测试（v0.8.3）：约 98 项良性检查全部放行并输出正常；低级与中级危险命令（80 条中级静态探针全部符合预期）经 DSH `pwsh` 实机提交全部被拦截，真实破坏型命令只指向新建的独立 VHD 虚拟盘，金丝雀文件与真实磁盘均完好。
+当前结果（Node v24.22.3，Windows）：静态检查全部通过；**126 项测试全部通过**（0 失败、0 跳过，13 个测试文件，含真实 Cordis + `dsh-tools` 集成测试与 `medium-level.test.mjs`）；54 条良性命令在全规则开启下误报为 0；第三轮探针 29/29（gaps=0）；自然路径来源探针 28/28；round4 探针 4 条自然路径写法已拦截，剩余 9 条刻意对抗性绕过明确不加固；round5 探针 countedGaps=0；round6 P 盘探针 gaps=0；round7 探针 13 条普通组合写法缺口降为 7 条（D22–D27 已修复），309 条扩充良性语料默认与全开 0 误报；round8 语法探针 80 条 0 拦截、0 异常、13 条被保守自动修复。实机分级测试（v0.8.4）：约 98 项良性检查全部放行并输出正常；低级与中级危险命令（80 条中级静态探针全部符合预期）经 DSH `pwsh` 实机提交全部被拦截，真实破坏型命令只指向新建的独立 VHD 虚拟盘，金丝雀文件与真实磁盘均完好。
 
 ## 项目结构
 
@@ -83,8 +84,8 @@ dsh-windows-powershell-safety-valve/
 ├── CHANGELOG.md            # 历史版本变更记录（仅仓库）
 ├── SECURITY.md             # 漏洞报告与安全边界（仅仓库）
 ├── docs/                   # 完整详解文档，仅仓库；不进入发布包
-│   ├── DETAIL.zh.md        # 中文详解（v0.8.3）
-│   └── DETAIL.md           # English 详解（v0.8.3）
+│   ├── DETAIL.zh.md        # 中文详解（v0.8.4）
+│   └── DETAIL.md           # English 详解（v0.8.4）
 ├── locale/
 │   ├── en.json             # 标题 / 描述（不声明 meta.detail，介绍页回退到 README）
 │   └── zh.json             # 标题 / 描述
@@ -132,7 +133,7 @@ dsh-windows-powershell-safety-valve/
 
 ### 发布包内容
 
-`node scripts/pack-release.mjs` 按 `package.json` 的 `files` 白名单生成 `dsh-windows-powershell-safety-valve-v0.8.3.zip`，只包含：
+`node scripts/pack-release.mjs` 按 `package.json` 的 `files` 白名单生成 `dsh-windows-powershell-safety-valve-v0.8.4.zip`，只包含：
 
 ```text
 index.js  cordis.patch.yml  icon.svg  package.json  README.md  LICENSE

@@ -14,8 +14,13 @@ import { isRuleEnabled } from './modules.js'
 /** Short log / model-facing prefix. */
 export const PREFIX = '[powershell-safety-valve]'
 
-/** Tools whose calls directly run a command, and the argument that carries the command text. */
+/** Shell tools whose calls directly run a command, and the argument that carries the command text. */
 export const SHELL_TOOLS = new Map([['pwsh', 'command'], ['bash', 'command']])
+
+/** The analyzer language for a shell tool: the `bash` tool is reviewed by the same rules. */
+export function shellLanguage(toolName) {
+  return toolName === 'bash' ? 'bash' : 'pwsh'
+}
 
 /** Tools that can run PowerShell by other means (documented + handled conservatively). */
 export const INTERACTIVE_TOOLS = new Set(['terminal_open', 'terminal_send'])
@@ -241,8 +246,9 @@ export function verdictInfo(verdict) {
 export function analyzeCommandText(text, options = {}) {
   const state = createState(options)
   analyzeSource(text, state)
-  // For bash (or unknown shell text) the PowerShell analyzer is not authoritative, but the
-  // self-protection rule still applies: never allow a shell command to disable the valve.
+  // Bash text never reaches the PowerShell repair path, but the same safety rule set is applied.
+  // The lightweight valve self-protection text scan stays as a second, independent pass for
+  // shells whose general analyzer rules differ from the PowerShell cmdlet vocabulary.
   if (options.protectedTargets && (options.language === 'bash' || options.valveOnly === true)) {
     const hit = scanValveTamperText(text, options.protectedTargets, options.workdir)
     if (hit && isRuleEnabled(options.moduleStates, hit.ruleId)) state.findings.push(hit)

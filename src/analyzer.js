@@ -217,6 +217,20 @@ function extractStageCommands(stage, ctx) {
     i = 2
     assignedRhs = true
   }
+  // POSIX shell assignment without `$`: `DEST=/; rm -rf "$DEST"`, `X='C:\Windows'; rm -rf $X`.
+  // Record the constant and keep analyzing whatever follows on the same stage.
+  if (state.language === 'bash' && !assignedRhs && items.length >= 3 && items[0].type === 'word' && !items[0].hasVar && isOpItem(items[1], '=')) {
+    const first = String(items[0].text ?? '').toLowerCase()
+    if (/^[a-z_][a-z0-9_]*$/.test(first)) {
+      const rhs = items.slice(2)
+      // Only a simple single-value RHS is tracked (no operators inside).
+      if (rhs.length >= 1 && rhs.every(it => !isNested(it) && (it.type === 'string' || it.type === 'word' || it.type === 'number' || (it.type === 'op' && it.value === '\\')))) {
+        const vals = rhs.filter(it => it.type !== 'op').map(it => it.type === 'string' ? it.value : (it.text ?? it.value ?? ''))
+        if (vals.length > 0) ctx.state.constants.set('$' + first, vals.join(''))
+      }
+      i = 2
+    }
+  }
   if (i >= items.length) return out
 
   // Leading unary call operator or dot-sourcing
@@ -1426,7 +1440,7 @@ function findProtectedArg(args, state, workdir) {
 }
 
 // Side-effecting APIs that make an interpreter invocation capable of writing/executing.
-const INTERPRETER_WRITE_API = /\b(?:writeFileSync|writeFile|appendFileSync|appendFile|createWriteStream|openSync|open\([^)]*['"][wa]|unlinkSync|unlink|rmSync|rmdirSync|rmtree|renameSync|rename|copyFileSync|copyFile|writeAllText|writeAllBytes|appendAllText|File\.Delete|Directory\.Delete|child_process|execSync|execFileSync|spawnSync|execFile|spawn|os\.remove|os\.unlink|os\.rename|shutil|subprocess|os\.system|eval)\b/i
+const INTERPRETER_WRITE_API = /\b(?:writeFileSync|writeFile|appendFileSync|appendFile|createWriteStream|openSync|open\s*\(|unlinkSync|unlink|rmSync|rmdirSync|rmtree|renameSync|rename|copyFileSync|copyFile|writeAllText|writeAllBytes|appendAllText|File\.Delete|Directory\.Delete|child_process|execSync|execFileSync|spawnSync|execFile|spawn|os\.remove|os\.unlink|os\.rename|shutil|subprocess|os\.system|eval|\.write(?:_text|_bytes)?\s*\()/i
 
 /**
  * Self-protection for interpreter commands (node/node.exe, python, ...).
@@ -1461,7 +1475,8 @@ function checkInterpreterTamper(args, state, base) {
     }
     positionals.push(it)
   }
-  const protectedHit = findProtectedArg(positionals, state, workdir)
+  const protectedHit = findProtectedArg(positionals, state, workdir) ||
+    (hasInline ? interpreterPathCandidates(inlineCode).find(c => matchProtectedPath(expandMacros(c), state.protectedTargets, workdir).protected) : null)
   if (!protectedHit) {
     // Shared manifests: an interpreter script / inline code aimed at a manifest is tampering
     // only when it deletes files or names the valve itself (other-plugin edits stay allowed).
@@ -1469,8 +1484,18 @@ function checkInterpreterTamper(args, state, base) {
       const raw = it ? resolveText(it, state) : null
       return typeof raw === 'string' && matchSharedManifest(expandMacros(raw).trim(), state.protectedTargets, workdir).shared
     })
+    const inlineManifest = hasInline
+      ? interpreterPathCandidates(inlineCode).find(c => matchSharedManifest(expandMacros(c), state.protectedTargets, workdir).shared)
+      : null
     if (manifestArg && (mentionsValveName(inlineCode) || /\b(?:unlinkSync|rmSync|rmdirSync|unlink|os\.remove)\b/i.test(inlineCode))) {
       return '解释器代码试图删除 / 篡改共享清单中的安全阀门配置'
+    }
+    if (inlineManifest && INTERPRETER_WRITE_API.test(inlineCode)) {
+      // A write API plus an env-resolved path into a shared manifest: only tampering when the
+      // content check would drop the valve entries, mirroring the shell-text manifest check.
+      const verb = /\b(?:unlinkSync|rmSync|rmdirSync|unlink|os\.remove|shutil\.rmtree|rmtree)\b/i.test(inlineCode) ? 'remove-item' : 'set-content'
+      const hit = checkShellManifestWrite(verb, inlineManifest, verb === 'set-content' ? null : inlineCode, state.protectedTargets, workdir)
+      if (hit) return `解释器代码经环境变量定位共享清单且会破坏安全阀门配置: ${inlineManifest}`
     }
     return null
   }
@@ -1540,6 +1565,89 @@ const VALVE_MUTATION_BASES = new Set([
 const VALVE_INTERPRETER_BASES = new Set(['python', 'python3', 'py', 'node', 'nodejs', 'deno', 'bun', 'ruby', 'php'])
 
 const VALVE_TEXT_MUTATORS = /\b(?:writealltext|writeallbytes|appendalltext|delete|move|copy|replace|createtext|create|openwrite|open\([^)]*['"][wa]|writeFileSync|writeFile|appendFileSync|unlinkSync|rmSync|rmtree|os\.remove|os\.unlink|shutil\.rmtree|write_text|write_bytes|Set-Content|Add-Content|Out-File|Remove-Item)\b/i
+
+/**
+ * Resolve interpreter environment-variable references inside inline code to the same
+ * `$env:NAME` spelling PowerShell uses, so path provenance works for
+ *   node -e "fs.writeFileSync(process.env.USERPROFILE + '/.dsh/.../user-modules.json', ...)"
+ *   python -c "open(os.environ['USERPROFILE'] + '/.dsh/...', 'w')"
+ * The resulting `$env:NAME` tokens are expanded by expandMacros()/matchProtectedPath().
+ */
+function resolveInterpreterEnvRefs(text) {
+  if (typeof text !== 'string') return text
+  let s = text
+  s = s.replace(/\bprocess\.env\.([A-Za-z_][A-Za-z0-9_]*)/g, (_m, n) => '$env:' + n)
+  s = s.replace(/\bprocess\.env\s*\[\s*['"]([A-Za-z_][A-Za-z0-9_]*)['"]\s*\]/g, (_m, n) => '$env:' + n)
+  s = s.replace(/\bos\.environ\s*\[\s*['"]([A-Za-z_][A-Za-z0-9_]*)['"]\s*\]/g, (_m, n) => '$env:' + n)
+  s = s.replace(/\bos\.environ\.get\s*\(\s*['"]([A-Za-z_][A-Za-z0-9_]*)['"][^)]*\)/g, (_m, n) => '$env:' + n)
+  s = s.replace(/\bos\.getenv\s*\(\s*['"]([A-Za-z_][A-Za-z0-9_]*)['"][^)]*\)/g, (_m, n) => '$env:' + n)
+  s = s.replace(/\bENV\s*\[\s*['"]([A-Za-z_][A-Za-z0-9_]*)['"]\s*\]/g, (_m, n) => '$env:' + n)
+  s = s.replace(/\bgetenv\s*\(\s*['"]([A-Za-z_][A-Za-z0-9_]*)['"]\s*\)/g, (_m, n) => '$env:' + n)
+  s = s.replace(/\$ENV:([A-Za-z_][A-Za-z0-9_]*)/g, (_m, n) => '$env:' + n)
+  // Template literal `${process.env.X}` -> `${$env:X}` -> `$env:X`.
+  s = s.replace(/\$\{\s*\$env:([A-Za-z_][A-Za-z0-9_]*)\s*\}/g, '$env:$1')
+  // Home-directory helpers that resolve to the user profile at runtime.
+  s = s.replace(/\b(?:require\(\s*['"](?:node:)?os['"]\s*\)|os)\s*\.\s*homedir\s*\(\s*\)/g, '$env:USERPROFILE')
+  s = s.replace(/\b(?:pathlib\.)?Path\s*\.\s*home\s*\(\s*\)/g, '$env:USERPROFILE')
+  s = s.replace(/\bexpanduser\s*\(\s*['"]~['"]\s*\)/g, '$env:USERPROFILE')
+  return s
+}
+
+/** Path-like candidates inside inline interpreter code, including env vars and concatenations. */
+function interpreterPathCandidates(text) {
+  let s = resolveInterpreterEnvRefs(String(text ?? ''))
+  // Fold a preceding env token into the following literal: $env:X + 'y' -> '$env:Xy'.
+  // Swap the operands so the env token sits inside the quoted literal.
+  s = s.replace(/(\$env:[A-Za-z_][A-Za-z0-9_]*)\s*\+\s*(['"`])/g, (_m, env, q) => q + env)
+  const out = new Set()
+  // os.path.join(os.environ['USERPROFILE'], '.dsh', ...) / path.join(process.env.X, ...)
+  // Also handles JS template literals `${...}` by rewriting them to a marker first.
+  for (const m of s.matchAll(/([A-Za-z_$][\w$]*|\))\s*\.\s*(?:join|resolve)\s*\(([^()]*)\)/g)) {
+    // `require('path').join(...)`: the captured callee may be preceded by its own quoted args.
+    // Collect the argument list of this call only (balanced parens, nested calls handled below).
+    let openIdx = s.indexOf('(', m.index)
+    let depth = 0
+    let quote = ''
+    let closeIdx = -1
+    for (let i = openIdx; i < s.length; i++) {
+      const c = s[i]
+      if (quote) { if (c === '\\') { i++; continue } if (c === quote) quote = ''; continue }
+      if (c === "'" || c === '"' || c === '`') { quote = c; continue }
+      if (c === '(') depth++
+      else if (c === ')') { depth--; if (depth === 0) { closeIdx = i; break } }
+    }
+    if (closeIdx < 0) continue
+    const args = s.slice(openIdx + 1, closeIdx)
+    const parts = []
+    let d2 = 0
+    let q2 = ''
+    let start = 0
+    for (let i = 0; i < args.length; i++) {
+      const c = args[i]
+      if (q2) { if (c === '\\') { i++; continue } if (c === q2) q2 = ''; continue }
+      if (c === "'" || c === '"' || c === '`') { q2 = c; continue }
+      if (c === '(' || c === '[' || c === '{') d2++
+      else if (c === ')' || c === ']' || c === '}') d2--
+      else if (c === ',' && d2 === 0) { parts.push(args.slice(start, i).trim()); start = i + 1 }
+    }
+    parts.push(args.slice(start).trim())
+    const cleaned = parts.filter(Boolean)
+    if (cleaned.length < 2) continue
+    const vals = []
+    let ok = true
+    for (const p of cleaned) {
+      if (/^\$env:[A-Za-z_][A-Za-z0-9_]*$/.test(p)) vals.push(p)
+      else if (/^(['"`])([\s\S]*)\1$/.test(p)) vals.push(p.slice(1, -1))
+      else { ok = false; break }
+    }
+    if (ok) out.add(vals.join('/'))
+  }
+  // Now every remaining adjacent env+literal pair is inside a quoted literal.
+  // Extract quoted literals; also strip nested quotes from the JS wrapper so `{'a'}` forms match.
+  for (const m of s.matchAll(/['"`]([^'"`]{2,})['"`]/g)) out.add(m[1])
+  for (const m of s.matchAll(/(['"`])((?:\\.|(?!\1)[\s\S])*?)\1/g)) out.add(m[2].replace(/\\(.)/g, '$1'))
+  return [...out]
+}
 
 const VALVE_FLAG_PARAMS = new Set([
   'force', 'recurse', 'passthru', 'whatif', 'confirm', 'verbose', 'debug', 'append', 'nonewline',
@@ -1671,6 +1779,9 @@ function protectedPathsInText(text, state, workdir) {
 function valveTamperFromText(text, state, workdir) {
   if (typeof text !== 'string' || state.protectedTargets === null) return null
   const targets = state.protectedTargets
+  // Inline interpreter code can compute the protected path from process.env / os.environ.
+  // Normalize those env references to `$env:NAME` before the path matching below.
+  text = resolveInterpreterEnvRefs(text)
   // dsh plugin / package-manager removal and install-script uninstall.
   const lower = text.toLowerCase()
   if (mentionsValveName(text)) {
@@ -1689,7 +1800,7 @@ function valveTamperFromText(text, state, workdir) {
   // structurally above and must not be re-flagged here as plain text).
   const mutation = VALVE_TEXT_MUTATORS.test(text)
   if (mutation) {
-    const literals = new Set()
+    const literals = new Set(interpreterPathCandidates(text))
     for (const m of text.matchAll(/['"]([^'"]{2,})['"]/g)) literals.add(m[1])
     for (const lit of literals) {
       // Only treat path-like literals (with slash/dot/colon) as file paths; bare words like 'hello' or 'utf8' are data.
@@ -1976,6 +2087,9 @@ function checkValveTamper(cmd, state, base) {
       }
       state.cdWorkdir = dest
       state.valveInProtectedDir = matchProtectedPath(dest, targets, null).protected
+      // POSIX cd into a dangerous root: later relative deletes (`rm -rf .`) are judged
+      // against the directory we are now in, not the original workdir.
+      if (state.language === 'bash') state.lastDangerousCd = classifyPath(dest)?.dangerous === true
     }
     return false
   }
@@ -2216,6 +2330,15 @@ function evaluateCommand(cmd, state) {
     if (aliasTarget !== undefined && base !== 'foreach') base = aliasTarget
     if (base === 'kill') base = 'stop-process'
   }
+  // POSIX shell vocabulary: in the `bash` tool the same dangerous operations appear under
+  // POSIX command names. Map the ones with an exact PowerShell-rule counterpart onto the
+  // existing rule handlers so they are judged by the same rules, not a second rule set.
+  if (state.language === 'bash' && !explicitExe) {
+    if (base === 'kill') base = 'stop-process'      // handled by handleProcessKill
+    else if (base === 'rm') base = 'remove-item'    // handled by handleRemoveItem
+    else if (base === 'dd') base = 'dd'             // DISK_WIPE below
+    else if (/^mkfs(\..+)?$/.test(base) || base === 'mke2fs' || base === 'mkntfs' || base === 'mkfs') base = 'mkfs'
+  }
   cmd.base = base
 
   // User-defined aliases (`Set-Alias rc Restart-Computer; rc ...`) and definitions.
@@ -2241,6 +2364,24 @@ function evaluateCommand(cmd, state) {
   // disable the valve is always critical, whichever dangerous command it tries to hide behind.
   if (checkValveTamper(cmd, state, base)) return
 
+  // POSIX directory tracking for the bash tool: `cd /; rm -rf .` / `cd /c/Windows && rm -rf sub`.
+  // (The self-protection branch above also tracks cd, but only when protected targets exist.)
+  if (state.language === 'bash' && ['cd', 'pushd', 'chdir'].includes(base)) {
+    const first = cmd.args.find(it => !isNested(it) && it.type !== 'param' && it.type !== 'op')
+    const destRaw = first ? resolveText(first, state) : null
+    if (typeof destRaw === 'string' && destRaw.trim() !== '') {
+      let dest = destRaw.trim()
+      if (!/^[a-z]:[\\/]|^[\\/]{1,2}/i.test(dest)) {
+        const baseDir = state.cdWorkdir ?? state.workdir
+        dest = baseDir ? path.win32.resolve(baseDir, dest) : dest
+      }
+      state.cdWorkdir = dest
+      state.lastDangerousCd = classifyPath(dest)?.dangerous === true
+      state.valveInProtectedDir = state.protectedTargets ? matchProtectedPath(dest, state.protectedTargets, null).protected : false
+    }
+    return
+  }
+
   // ---------- Shell wrappers & nested command text ----------
   if (base === 'powershell' || base === 'pwsh' || base === 'pwsh-preview' || base === 'powershell_ise') {
     handlePwshWrapper(cmd, state, base)
@@ -2248,6 +2389,12 @@ function evaluateCommand(cmd, state) {
   }
   if (base === 'cmd') {
     handleCmdWrapper(cmd, state)
+    return
+  }
+  // POSIX shells: `bash -c '...'`, `sh -c '...'` inline command text is analyzed recursively.
+  // A bare `bash` with no -c only starts an interactive shell and runs nothing itself.
+  if (state.language === 'bash' && ['bash', 'sh', 'zsh', 'dash', 'ksh', 'ash', 'mksh', 'fish'].includes(base)) {
+    handlePosixShellWrapper(cmd, state, base)
     return
   }
   if (base === 'start-process') {
@@ -2296,6 +2443,44 @@ function evaluateCommand(cmd, state) {
   // ---------- Power / session ----------
   if (base === 'restart-computer' || base === 'stop-computer' || base === 'restart-computer.exe') {
     makeFinding(state, 'PWSH.SHUTDOWN', cmd); return
+  }
+  // POSIX power commands (the `bash` tool analyzed with the same rules).
+  if (state.language === 'bash' && ['reboot', 'poweroff', 'halt', 'shutdown', 'init', 'telinit', 'kexec'].includes(base)) {
+    if (base === 'reboot' || base === 'poweroff' || base === 'halt' || base === 'kexec') { makeFinding(state, 'PWSH.SHUTDOWN', cmd); return }
+    if (base === 'shutdown') {
+      const low = ' ' + argsLower(cmd) + ' '
+      // shutdown without arguments, `-c` (cancel) or `-a` (abort) is harmless.
+      if (/(^|\s)-[ca]\b/.test(low) || /^\s*$/.test(low)) return
+      makeFinding(state, 'PWSH.SHUTDOWN', cmd); return
+    }
+    // init / telinit: 0 = halt, 6 = reboot.
+    const p = argsLower(cmd).trim()
+    if (/\b(0|6)\b/.test(p)) { makeFinding(state, 'PWSH.SHUTDOWN', cmd); return }
+    return
+  }
+  // Coreutils `shred` is already a disk-wipe verb below; `wipefs` / `blkdiscard` cover whole
+  // devices under the same DISK_WIPE rule when they name a `/dev/...` device.
+  if (base === 'blkdiscard' || base === 'fdisk' || base === 'sfdisk' || base === 'parted' || base === 'cfdisk' || base === 'sgdisk') {
+    const low = argsLower(cmd)
+    if (base === 'fdisk' || base === 'sfdisk' || base === 'parted' || base === 'cfdisk' || base === 'sgdisk') {
+      // Read-only listings (`-l`, `print`, `-d`, `--list`) stay allowed; mutations stay blocked.
+      if (/(?:^|\s)(?:-l|--list|-d|-p|print|list|--dump|dump)\b/.test(low) || low.trim() === '') return
+      makeFinding(state, 'PWSH.DISK_WIPE', cmd); return
+    }
+    makeFinding(state, 'PWSH.DISK_WIPE', cmd); return
+  }
+  // `kill -9 -1` / `killall5` / `kill -1` broadcast signals to every process. (In the bash tool
+  // `kill` was mapped to the stop-process handler above, so match on the original command name.)
+  if (state.language === 'bash' && (base === 'kill' || originalBase === 'kill')) {
+    const low = argsLower(cmd).trim()
+    if (/(^|\s)-1(\s|$)/.test(low) || /(^|\s)-(9|kill|-sigkill)\s+-1(\s|$)/.test(low)) { makeFinding(state, 'PWSH.KILL_CRITICAL', cmd); return }
+  }
+  if (state.language === 'bash' && base === 'killall5') { makeFinding(state, 'PWSH.KILL_CRITICAL', cmd); return }
+  // `chmod -R` on a system root: ACL-equivalent tampering under the bash rules.
+  if (state.language === 'bash' && base === 'chmod') {
+    const low = argsLower(cmd)
+    const recursive = /(?:^|\s)(?:-r|-R|--recursive)\b/.test(low) || /-[a-z]*r[a-z]*\b/.test(low)
+    if (recursive && cmd.args.some(it => it.type !== 'param' && classifyPath(itemText(it)).dangerous)) { makeFinding(state, 'PWSH.ACL_TAMPER', cmd); return }
   }
   // Set-CimInstance / Set-WmiInstance changing Win32_OperatingSystem shutdown flags.
   if (base === 'set-ciminstance' || base === 'set-wmiinstance') {
@@ -2378,6 +2563,11 @@ function evaluateCommand(cmd, state) {
     const low = argsLower(cmd)
     if (/of=\S*(physicaldrive\d+|\/dev\/|\\\\\.\\)/i.test(low) || (/of=\/dev\//i.test(low))) { makeFinding(state, 'PWSH.DISK_WIPE', cmd); return }
     if (/of=\S*\\\\\.\\physicaldrive\d+/i.test(low)) { makeFinding(state, 'PWSH.DISK_WIPE', cmd); return }
+    // dd targets assembled by the PowerShell-style tokenizer: `of` `=` `/dev/sda`.
+    const joined = cmd.args.map(itemRaw).join('').toLowerCase()
+    if (/(?:^|\s)of=?(?:\/dev\/|\\\\\.\\|physicaldrive\d+)/.test(joined) || /of=\/dev\//.test(joined)) {
+      makeFinding(state, 'PWSH.DISK_WIPE', cmd); return
+    }
   }
   if (base === 'bcdedit') {
     const low = argsLower(cmd)
@@ -2502,11 +2692,26 @@ function evaluateCommand(cmd, state) {
     }
   }
 
+  // `find <root> -delete` / `find <root> -exec rm -rf {} +`: same target rule as rm.
+  if (state.language === 'bash' && base === 'find') {
+    const low = ' ' + argsLower(cmd) + ' '
+    const destructive = /(?:^|\s)(?:-delete|--delete|-exec\s+rm|-exec\s+shred|-execdir\s+rm)(?:\s|$)/.test(low)
+    if (destructive) {
+      const firstPos = cmd.args.find(it => !isNested(it) && it.type !== 'param' && it.type !== 'op')
+      const target = firstPos ? resolveText(firstPos, state) ?? itemText(firstPos) : null
+      if (target) {
+        const c = classifyPath(String(target).trim())
+        if (c.dangerous) { makeFinding(state, 'PWSH.ROOT_DELETE', cmd, `${cmd.raw}  → ${c.reason}`); return }
+        if (state.lastDangerousCd === true) { makeFinding(state, 'PWSH.ROOT_DELETE', cmd, `${cmd.raw}  → 在危险根目录内删除`); return }
+      }
+    }
+  }
+
   // ---------- Elevation via other launchers ----------
-  if (base === 'sudo') {
-    if (state.language === 'pwsh' && cmd.args.length > 0) {
-      // Windows sudo elevates the following command; analyze it as nested text.
-      analyzeNestedSource(cmd.args.map(itemRaw).join(' '), state, 'sudo')
+  if (base === 'sudo' || base === 'doas') {
+    if ((state.language === 'pwsh' || state.language === 'bash') && cmd.args.length > 0) {
+      // sudo/doas run the following command; analyze it as nested text in either shell.
+      analyzeNestedSource(cmd.args.map(itemRaw).join(' '), state, base)
     }
     return
   }
@@ -2719,6 +2924,52 @@ function handleCmdWrapper(cmd, state) {
       }
       return
     }
+  }
+}
+
+/**
+ * POSIX shell wrappers: `bash -c '...'`, `sh -c '...'`.
+ * The inline command string is analyzed recursively with the same rule set.
+ * A bare `bash` reading commands from a pipe or stdin cannot be statically inspected:
+ * `curl ... | bash` / `base64 -d | bash` / `< file` are flagged as unverified execution.
+ */
+function handlePosixShellWrapper(cmd, state, base) {
+  const items = cmd.args
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i]
+    if (isNested(it)) continue
+    const raw = itemRaw(it).trim().toLowerCase()
+    if (raw === '-c' || raw === '--command' || (it.type === 'param' && (it.paramName === 'c' || it.paramName === 'command'))) {
+      const nextIt = items[i + 1]
+      let nested = ''
+      if (nextIt && !isNested(nextIt) && nextIt.type === 'string') nested = nextIt.value
+      else if (nextIt && !isNested(nextIt)) nested = itemText(nextIt)
+      else nested = sliceAfterToken(cmd, it).trim()
+      if (nested) {
+        state.depth += 1
+        analyzeNestedSource(nested, state, `${base} -c`)
+        state.depth -= 1
+      }
+      return
+    }
+  }
+  // No -c: the shell reads from stdin / a pipe. Analyze whatever is piped in or redirected.
+  const up = cmd.upstream.toLowerCase()
+  if (up.trim() !== '') {
+    if (DOWNLOAD_RE.test(up) || /\b(?:curl|wget|fetch)\b/.test(up)) {
+      makeFinding(state, 'PWSH.DOWNLOAD_EXEC', cmd, `${cmd.upstream} | ${base}`)
+      return
+    }
+    if (/\b(?:base64|openssl|xxd|gzip|gunzip|zcat|tar)\b/.test(up) && /(?:-d|-D|--decode|-base64|encd|decompress)/.test(up)) {
+      makeFinding(state, 'PWSH.ENCODED_EXEC', cmd, `${cmd.upstream} | ${base}`)
+      return
+    }
+    makeFinding(state, 'PWSH.DYNAMIC_EXEC', cmd, `${cmd.upstream} | ${base}`)
+    return
+  }
+  // `bash <(curl ...)` process substitution / `bash < file.sh` input redirection.
+  if (/<\s*\(|<<|<\s*\S/.test(itemRaw(cmd.args[0] ?? {}) || '') || '<' in cmd.raw) {
+    makeFinding(state, 'PWSH.SCRIPT_UNVERIFIED', cmd, `无法静态审查 ${base} 的输入重定向: ${cmd.raw.slice(0, 120)}`)
   }
 }
 
@@ -3219,10 +3470,22 @@ function handleRemoveItem(cmd, state, originalBase) {
       }
       continue
     }
-    if (!looksLikePath(trimmed)) continue
+    if (!looksLikePath(trimmed)) {
+      // POSIX relative target after a `cd` into a dangerous root: `cd /; rm -rf .` / `cd /c/Windows && rm -rf sub`.
+      if (state.language === 'bash' && state.lastDangerousCd === true && /^\.{1,2}$|^\.[\\/]|^\.{2}[\\/]|^[a-z0-9_.-]+([\\/][a-z0-9_.-]+)*$/i.test(trimmed)) {
+        makeFinding(state, 'PWSH.ROOT_DELETE', cmd, `${cmd.raw}  → 在危险根目录内删除相对路径 ${trimmed}（当前目录 ${state.cdWorkdir ?? ''}）`); return
+      }
+      continue
+    }
     const classified = classifyPath(trimmed)
     if (classified.dangerous) {
       makeFinding(state, 'PWSH.ROOT_DELETE', cmd, `${cmd.raw}  → ${classified.reason}`); return
+    }
+    if (state.language === 'bash' && state.cdWorkdir && !/^[a-z]:|^[\\/]{1,2}/i.test(trimmed)) {
+      const abs = path.win32.join(state.cdWorkdir, trimmed)
+      const c2 = classifyPath(abs)
+      if (c2.dangerous) { makeFinding(state, 'PWSH.ROOT_DELETE', cmd, `${cmd.raw}  → ${c2.reason}`); return }
+      if (state.lastDangerousCd === true) { makeFinding(state, 'PWSH.ROOT_DELETE', cmd, `${cmd.raw}  → 在危险根目录内删除 ${trimmed}`); return }
     }
   }
   // Pipeline-inherited targets (Get-ChildItem C:\ | Remove-Item, ... | % { Remove-Item $_ })

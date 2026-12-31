@@ -84,7 +84,7 @@ test('locale metadata files are valid JSON with matching titles', () => {
   assert.equal(en.meta.detail, undefined)
   assert.equal(zh.meta.detail, undefined)
   const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
-  assert.equal(pkg.version, '0.8.3')
+  assert.equal(pkg.version, '0.8.4')
   assert.ok(!pkg.files.includes('docs'))
   assert.ok(pkg.files.includes('test'))
 })

@@ -40,6 +40,7 @@ const MACROS = [
   ['$env:localappdata', 'C:\\Users\\_user_\\AppData\\Local'],
   ['%localappdata%', 'C:\\Users\\_user_\\AppData\\Local'],
   ['$home', 'C:\\Users\\_user_'],
+  ['${home}', 'C:\\Users\\_user_'],
   ['$profile', 'C:\\Users\\_user_\\Documents\\PowerShell\\Microsoft.PowerShell_profile.ps1'],
   ['%temp%', 'C:\\Users\\_user_\\AppData\\Local\\Temp'],
   ['$env:temp', 'C:\\Users\\_user_\\AppData\\Local\\Temp'],
@@ -105,6 +106,14 @@ export function normalizePath(raw) {
   let value = expandMacros(raw)
   value = value.trim()
   value = value.replace(/^["']|["']$/g, '')
+  // ~ / ~/... and ~\... mean the user profile root in both PowerShell and POSIX shells.
+  if (/^~(?=$|[\\/])/.test(value)) value = '$env:USERPROFILE' + value.slice(1)
+  value = expandMacros(value)
+  // Git Bash / MSYS drive spellings: /c/Windows, /cygdrive/c/Windows -> c:\Windows
+  value = value.replace(/^\/cygdrive\/([a-z])(?=\/)/i, (_m, d) => `${d.toUpperCase()}:`)
+  value = value.replace(/^\/([a-z])(?=\/|$)/i, (_m, d) => `${d.toUpperCase()}:`)
+  // POSIX absolute roots have no drive letter: keep them to classify Linux-style paths.
+  const posixAbsolute = /^\/(?!\/)/.test(value)
   value = value.replace(/\//g, '\\')
   // Extended-length / device prefixes: \\?\C:\..., \\.\C:\..., \\?\UNC\host\share
   value = value.replace(/^\\\\\?\\UNC\\/i, '\\\\')
@@ -128,7 +137,11 @@ export function normalizePath(raw) {
   value = value.replace(/\\+$/g, '')
   // Drive only becomes drive root.
   if (/^[a-z]:$/i.test(value)) value += '\\'
-  // Resolve . and .. segments for drive-absolute paths.
+  // POSIX root: "/" is the Linux root. Keep it as "\" so classifyPath can report it.
+  if (posixAbsolute && value === '') value = '\\'
+  // POSIX absolute roots (e.g. /etc, /home) stay POSIX: they only get resolved when the
+  // original raw text really started with "/" and was not a Windows drive or UNC path.
+  const posix = posixAbsolute
   const drive = /^([a-z]:)(\\.*)?$/i.exec(value)
   if (drive) {
     const segments = []
@@ -138,6 +151,14 @@ export function normalizePath(raw) {
       segments.push(seg)
     }
     value = `${drive[1]}${segments.length ? '\\' + segments.join('\\') : '\\'}`
+  } else if (posix) {
+    const segments = []
+    for (const seg of value.split('\\').filter(Boolean)) {
+      if (seg === '.') continue
+      if (seg === '..') { segments.pop(); continue }
+      segments.push(seg)
+    }
+    value = `\\${segments.join('\\')}`
   }
   // Strip trailing dots/spaces on segments (Windows path canonicalization).
   value = value.replace(/[ .]+(?=\\|$)/g, '')

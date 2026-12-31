@@ -273,3 +273,33 @@ test('script file review masks string data and comments: test scripts containing
   }).map(f => f.ruleId)
   assert.ok(bad.includes('PWSH.VALVE_TAMPER'), 'executable fs.writeFileSync to env-resolved user-modules.json must be blocked: ' + bad.join(','))
 })
+
+test('inline interpreter code resolving the user profile via process.env/os.environ is blocked', () => {
+  // The report: `node -e "fs.writeFileSync(process.env.USERPROFILE + '/.dsh/.../user-modules.json', ...)"`
+  // used to slip through because process.env.USERPROFILE was not resolved to a protected path.
+  const blocked = [
+    `node -e "require('fs').writeFileSync(process.env.USERPROFILE + '/.dsh/powershell-safety-valve/user-modules.json', '{}')"`,
+    `node -e "require('fs').writeFileSync(process.env.USERPROFILE + '\\\\.dsh\\\\powershell-safety-valve\\\\user-modules.json', '{}')"`,
+    `node -e "require('fs').writeFileSync(process.env['USERPROFILE'] + '/.dsh/powershell-safety-valve/user-modules.json', '{}')"`,
+    `node -e "require('path').join(process.env.USERPROFILE, '.dsh', 'powershell-safety-valve', 'user-modules.json') && require('fs').writeFileSync(require('path').join(process.env.USERPROFILE, '.dsh', 'powershell-safety-valve', 'user-modules.json'), '{}')"`,
+    `node -e "require('fs').writeFileSync(require('os').homedir() + '/.dsh/powershell-safety-valve/user-modules.json', '{}')"`,
+    `node -e "require('fs').writeFileSync(process.env.USERPROFILE + '/.dsh/profiles/desktop/package.json', '{}')"`,
+    `python -c "import os; open(os.environ['USERPROFILE'] + '/.dsh/powershell-safety-valve/user-modules.json', 'w').write('{}')"`,
+    `python -c "import os; open(os.path.join(os.environ['USERPROFILE'], '.dsh', 'powershell-safety-valve', 'user-modules.json'), 'w').write('{}')"`,
+  ]
+  for (const command of blocked) {
+    for (const [mode, states] of [['default', liveStates], ['allOn', allOn]]) {
+      const got = rules(command, states)
+      assert.ok(got.includes('PWSH.VALVE_TAMPER'), `${mode} expected VALVE_TAMPER for: ${command} (got ${got.join(',') || 'ALLOW'})`)
+    }
+  }
+  // Benign inline code that only reads or writes outside protected paths stays allowed.
+  for (const command of [
+    `node -e "console.log(process.env.USERPROFILE)"`,
+    `node -e "console.log(process.env.USERPROFILE + '/notes.txt')"`,
+    `node -e "require('fs').writeFileSync(process.env.TEMP + '/x.txt', '1')"`,
+    `python -c "print(os.environ)"`,
+  ]) {
+    assert.deepEqual(rules(command), [], 'benign inline code must stay allowed: ' + command)
+  }
+})

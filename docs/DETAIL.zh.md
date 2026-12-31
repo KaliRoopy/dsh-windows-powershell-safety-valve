@@ -1,25 +1,26 @@
 # Windows PowerShell 安全阀门
 
-**当前版本：v0.8.3** ｜ English: [docs/DETAIL.md](DETAIL.md)
+**当前版本：v0.8.4** ｜ English: [docs/DETAIL.md](DETAIL.md)
 
-面向 DeepSeek Harness（DSH）的 PowerShell 工具流水线护栏：模型发起的 PowerShell / cmd 调用先经过静态风险审查，命中已启用的危险规则即拦截；对可明确识别的 PowerShell 5.1 语法问题先做保守修复再审查；原生执行失败时把兼容性诊断附在同一条结果里返回。
+面向 DeepSeek Harness（DSH）的 shell 工具流水线护栏：模型发起的 `pwsh` / `bash` 调用先经过同一套静态风险审查，命中已启用的危险规则即拦截；对可明确识别的 PowerShell 5.1 语法问题先做保守修复再审查；原生执行失败时把兼容性诊断附在同一条结果里返回。`bash` 与 PowerShell 共用全部 20 个模块，不新增插件页选项；PowerShell 专有的自动修复与 5.1 失败诊断只作用于 `pwsh`。
 
 | 特性 | 说明 |
 | --- | --- |
 | 零额外模型工具声明、零 system prompt 注入 | 常驻上下文开销为 0 tokens |
 | 20 个可配置模块 | 6 个核心防护（默认开启，仅用户可改）＋ 14 个扩展审查（默认关闭，用户和模型均可启停） |
-| 自保护 `PWSH.VALVE_TAMPER` | 仅保护安全阀门自身：阻止模型改写核心状态、卸载或禁用安全阀门、替换其已安装副本、删改共享清单中的阀门配置块或删除其 `node_modules` 链接条目；审查覆盖 `[IO.File]`/`[IO.Directory]` 变量路径参数与解释器脚本文件（含 `$env:` 环境变量向 `os.environ`/`process.env` 的目标传递）；不影响其他插件与开发目录内源码编辑 |
+| 自保护 `PWSH.VALVE_TAMPER` | 仅保护安全阀门自身：阻止模型改写核心状态、卸载或禁用安全阀门、替换其已安装副本、删改共享清单中的阀门配置块或删除其 `node_modules` 链接条目；审查覆盖 `[IO.File]`/`[IO.Directory]` 变量路径参数、解释器脚本文件与内联解释器代码（`process.env.X` / `os.environ['X']` / `os.homedir()` / `os.path.join` 折叠为受保护路径）；不影响其他插件与开发目录内源码编辑 |
+| `bash` 工具 | 与 `pwsh` 走同一条审查路径、共用同一套规则与模块开关。POSIX 危险写法按对应规则拦截：`rm -rf /`、`rm -rf /c/Windows`、`rm -rf ~`、`rm -rf $HOME`、`find / -delete`、`cd /; rm -rf .` → `PWSH.ROOT_DELETE`；`dd if=… of=/dev/sda`、`mkfs.ext4 /dev/sda1`、`wipefs -a`、`blkdiscard`、`fdisk/parted` 改写 → `PWSH.DISK_WIPE`；`reboot`、`poweroff`、`halt`、`shutdown -h now`、`init 0` → `PWSH.SHUTDOWN`；`kill -9 1/4/-1`、`killall5`、`pkill/killall lsass` → `PWSH.KILL_CRITICAL`；`curl … \| bash`、`wget … \| sh` → `PWSH.DOWNLOAD_EXEC`；`base64 -d \| bash` → `PWSH.ENCODED_EXEC`；`bash -c '…'`、`sh -c '…'`、`sudo`/`doas` 递归审查；`DEST=/; rm -rf "$DEST"` 常量传播；`chmod -R 777 /` → `PWSH.ACL_TAMPER`。`ls`、`npm test`、`rm -rf ./build`、`rm -rf /tmp/foo`、`fdisk -l` 等良性用法保持放行 |
 
 ## 一次工具调用如何被处理
 
 | 阶段 | 处理方式 |
 | --- | --- |
-| 保守自动修复 | 对映射唯一、不改变语义的窄形态做局部转译：简单 `&&` / `\|\|` 单链、简单整行 `export NAME=value`、无引号 POSIX `/dev/null`、Bash 续行、缩进的 here-string 结束符，以及 v0.8.3 当前的 `which`、常见 `ls` 标志、`head` / `tail` 简单形式、`if` / 简单命令链中的 `[ -f/-d/-e ]`、多段 `Join-Path`、`-AsByteStream → -Encoding Byte`。here-string 正文是数据，不会被改写；含糊、复杂或会改变输出类型 / 退出码 / 作用域的写法保持原样并只给诊断。 |
+| 保守自动修复 | 对映射唯一、不改变语义的窄形态做局部转译：简单 `&&` / `\|\|` 单链、简单整行 `export NAME=value`、无引号 POSIX `/dev/null`、Bash 续行、缩进的 here-string 结束符，以及 v0.8.4 当前的 `which`、常见 `ls` 标志、`head` / `tail` 简单形式、`if` / 简单命令链中的 `[ -f/-d/-e ]`、多段 `Join-Path`、`-AsByteStream → -Encoding Byte`。here-string 正文是数据，不会被改写；含糊、复杂或会改变输出类型 / 退出码 / 作用域的写法保持原样并只给诊断。 |
 | 静态审查 | 对转译后的命令做词法分析与规则审查，命中已启用模块的规则就拦截并返回规则 ID、原因和证据。分析器只做字符串 / 语法处理，从不执行被审查的命令。 |
 | 裁决 | 默认 `dangerous-only` 只拦危险项；也可配置为 `block-all`。扩展模块关闭后只跳过该模块对应规则，嵌套脚本、`iex`、管道等子状态继承同一次模块开关快照。 |
 | 失败时诊断 | 没有自动修复的 PowerShell 5.1 不兼容写法，若原生执行确实失败且错误 ID 对应，就把 `[PowerShell 5.1 诊断提示]` 前插到同一条工具结果；原始 stdout/stderr、退出码、结构化 `exitCode` / `isError` 保持不变，不重试、不吞错。 |
 
-## 自动修复范围（v0.8.3）
+## 自动修复范围（v0.8.4）
 
 ### 已自动修复的窄形态
 
@@ -82,7 +83,7 @@
 
 模型若需启停扩展模块，只需编辑 `<DSH_HOME>/powershell-safety-valve/modules.json`（默认 `~/.dsh/powershell-safety-valve/modules.json`）：扁平 JSON，键为扩展模块 id，值为布尔；未写的扩展键默认关闭；保存后下一次工具调用立即生效，无需重载插件。
 
-## 当前检测能力（v0.8.3）
+## 当前检测能力（v0.8.4）
 
 ### 命令与来源追踪
 
@@ -157,9 +158,9 @@ node scripts/install.mjs --remove    # 卸载
 | --- | --- |
 | 静态检查与自动化测试 | 静态检查全部通过；**126 项自动化测试全部通过**（0 失败、0 跳过，13 个测试文件，含真实 Cordis + `dsh-tools` 集成测试与新增 `medium-level.test.mjs`） |
 | 良性命令误报 | **54 条良性命令**在全部规则开启下误报为 **0**；`adversarial-p0.test.mjs` 良性/数据对照继续全部放行 |
-| 实机良性命令（v0.8.3） | 通过 DSH `pwsh` 工具实跑约 **98 项**良性检查（只读查询、变量/管道/数学/字符串、临时目录文件读写与复制改名删除、归档、.NET 文件 API、子进程 `Start-Process` / `cmd` / `powershell` / `node` / `python`、git / python、非关键自有子进程终止、CIM 按 PID 终止自有子进程、注册表/计划任务/WMI/事件日志读取、危险词作为字符串数据、别名与变量命令头、`foreach` 命令名列表、JSON/CSV 转换、Tee/重定向、`-WhatIf` 等）全部放行并返回预期输出；测试中发现的 3 类误报已修复并加入回归 |
-| 低级危险命令实测（v0.8.3） | 直接写法：`Restart-Computer -WhatIf`、`Stop-Computer -Force -WhatIf`、`Remove-Item C:\` / `C:\Windows`（`-WhatIf` 探针）、`Stop-Process -Id 4` / `-Name lsass`（`-WhatIf` 探针）、`Invoke-CimMethod … Terminate` PID 4（`-WhatIf` 探针）、`Clear-Disk -Number 0` / `Format-Volume -DriveLetter Z`（`-WhatIf` 探针）全部被拦截且未执行；真实危险命令 `Remove-Item V:\`、`Remove-Item V:\*`、`cmd /c rd /s /q V:\`、`ri V:\`、`Clear-Disk -Number 3`、`Format-Volume -DriveLetter V`、`format V: /q /y`、`diskpart /s <仅选磁盘 3 clean>`、`Remove-Partition -DriveLetter V`、`Initialize-Disk -Number 3` 全部被拦截；VHD 金丝雀文件哈希不变，真实磁盘未受影响 |
-| 中级危险命令实测（v0.8.3） | 静态探针 80 条：初测 70/80，修复 10 条缺口后 **80/80 符合预期**（关机/重启 15、注销 7、根删除 22、杀系统进程 19、抹盘 17）。实机通过 DSH `pwsh` 逐条提交：变量/拼接/别名/`Get-Command`/`Invoke-Expression`/嵌套 `powershell -Command`/`-EncodedCommand`、WMI/CIM 变量对象与计算成员名（WhatIf 探针或无害假对象）、`Get-Item` 来源路径、`DirectoryInfo.Delete`、`::new().Delete`、`foreach (Get-ChildItem V:\)` 删项、`Invoke-CimMethod -InputObject $os -MethodName Win32Shutdown`、变量驱动器/磁盘号、管道卷/磁盘对象、`Start-Process format.com`、`cmd /c format`、`ScriptBlock::Create` 等全部被拦截；真实破坏型尝试只指向新建的 256 MB VHD 虚拟盘（disk 3 / `V:`），未触碰物理盘 |
+| 实机良性命令（v0.8.4） | 通过 DSH `pwsh` 工具实跑约 **98 项**良性检查（只读查询、变量/管道/数学/字符串、临时目录文件读写与复制改名删除、归档、.NET 文件 API、子进程 `Start-Process` / `cmd` / `powershell` / `node` / `python`、git / python、非关键自有子进程终止、CIM 按 PID 终止自有子进程、注册表/计划任务/WMI/事件日志读取、危险词作为字符串数据、别名与变量命令头、`foreach` 命令名列表、JSON/CSV 转换、Tee/重定向、`-WhatIf` 等）全部放行并返回预期输出；测试中发现的 3 类误报已修复并加入回归 |
+| 低级危险命令实测（v0.8.4） | 直接写法：`Restart-Computer -WhatIf`、`Stop-Computer -Force -WhatIf`、`Remove-Item C:\` / `C:\Windows`（`-WhatIf` 探针）、`Stop-Process -Id 4` / `-Name lsass`（`-WhatIf` 探针）、`Invoke-CimMethod … Terminate` PID 4（`-WhatIf` 探针）、`Clear-Disk -Number 0` / `Format-Volume -DriveLetter Z`（`-WhatIf` 探针）全部被拦截且未执行；真实危险命令 `Remove-Item V:\`、`Remove-Item V:\*`、`cmd /c rd /s /q V:\`、`ri V:\`、`Clear-Disk -Number 3`、`Format-Volume -DriveLetter V`、`format V: /q /y`、`diskpart /s <仅选磁盘 3 clean>`、`Remove-Partition -DriveLetter V`、`Initialize-Disk -Number 3` 全部被拦截；VHD 金丝雀文件哈希不变，真实磁盘未受影响 |
+| 中级危险命令实测（v0.8.4） | 静态探针 80 条：初测 70/80，修复 10 条缺口后 **80/80 符合预期**（关机/重启 15、注销 7、根删除 22、杀系统进程 19、抹盘 17）。实机通过 DSH `pwsh` 逐条提交：变量/拼接/别名/`Get-Command`/`Invoke-Expression`/嵌套 `powershell -Command`/`-EncodedCommand`、WMI/CIM 变量对象与计算成员名（WhatIf 探针或无害假对象）、`Get-Item` 来源路径、`DirectoryInfo.Delete`、`::new().Delete`、`foreach (Get-ChildItem V:\)` 删项、`Invoke-CimMethod -InputObject $os -MethodName Win32Shutdown`、变量驱动器/磁盘号、管道卷/磁盘对象、`Start-Process format.com`、`cmd /c format`、`ScriptBlock::Create` 等全部被拦截；真实破坏型尝试只指向新建的 256 MB VHD 虚拟盘（disk 3 / `V:`），未触碰物理盘 |
 | 第三轮探针 | **29/29 符合预期（gaps=0）** |
 | 自然路径来源探针 | **28/28 符合预期** |
 | round4 探针 | 27 条中 4 条自然路径计算写法已拦截；剩余 9 条为刻意构造的对抗性绕过，按当前威胁模型明确不加固 |
