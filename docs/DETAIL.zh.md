@@ -1,6 +1,6 @@
 # Windows PowerShell 安全阀门
 
-**当前版本：v0.8.2** ｜ English: [docs/DETAIL.md](DETAIL.md)
+**当前版本：v0.8.3** ｜ English: [docs/DETAIL.md](DETAIL.md)
 
 面向 DeepSeek Harness（DSH）的 PowerShell 工具流水线护栏：模型发起的 PowerShell / cmd 调用先经过静态风险审查，命中已启用的危险规则即拦截；对可明确识别的 PowerShell 5.1 语法问题先做保守修复再审查；原生执行失败时把兼容性诊断附在同一条结果里返回。
 
@@ -14,12 +14,12 @@
 
 | 阶段 | 处理方式 |
 | --- | --- |
-| 保守自动修复 | 对映射唯一、不改变语义的窄形态做局部转译：简单 `&&` / `\|\|` 单链、简单整行 `export NAME=value`、无引号 POSIX `/dev/null`、Bash 续行、缩进的 here-string 结束符，以及 v0.8.2 当前的 `which`、常见 `ls` 标志、`head` / `tail` 简单形式、`if` / 简单命令链中的 `[ -f/-d/-e ]`、多段 `Join-Path`、`-AsByteStream → -Encoding Byte`。here-string 正文是数据，不会被改写；含糊、复杂或会改变输出类型 / 退出码 / 作用域的写法保持原样并只给诊断。 |
+| 保守自动修复 | 对映射唯一、不改变语义的窄形态做局部转译：简单 `&&` / `\|\|` 单链、简单整行 `export NAME=value`、无引号 POSIX `/dev/null`、Bash 续行、缩进的 here-string 结束符，以及 v0.8.3 当前的 `which`、常见 `ls` 标志、`head` / `tail` 简单形式、`if` / 简单命令链中的 `[ -f/-d/-e ]`、多段 `Join-Path`、`-AsByteStream → -Encoding Byte`。here-string 正文是数据，不会被改写；含糊、复杂或会改变输出类型 / 退出码 / 作用域的写法保持原样并只给诊断。 |
 | 静态审查 | 对转译后的命令做词法分析与规则审查，命中已启用模块的规则就拦截并返回规则 ID、原因和证据。分析器只做字符串 / 语法处理，从不执行被审查的命令。 |
 | 裁决 | 默认 `dangerous-only` 只拦危险项；也可配置为 `block-all`。扩展模块关闭后只跳过该模块对应规则，嵌套脚本、`iex`、管道等子状态继承同一次模块开关快照。 |
 | 失败时诊断 | 没有自动修复的 PowerShell 5.1 不兼容写法，若原生执行确实失败且错误 ID 对应，就把 `[PowerShell 5.1 诊断提示]` 前插到同一条工具结果；原始 stdout/stderr、退出码、结构化 `exitCode` / `isError` 保持不变，不重试、不吞错。 |
 
-## 自动修复范围（v0.8.2）
+## 自动修复范围（v0.8.3）
 
 ### 已自动修复的窄形态
 
@@ -82,7 +82,7 @@
 
 模型若需启停扩展模块，只需编辑 `<DSH_HOME>/powershell-safety-valve/modules.json`（默认 `~/.dsh/powershell-safety-valve/modules.json`）：扁平 JSON，键为扩展模块 id，值为布尔；未写的扩展键默认关闭；保存后下一次工具调用立即生效，无需重载插件。
 
-## 当前检测能力（v0.8.2）
+## 当前检测能力（v0.8.3）
 
 ### 命令与来源追踪
 
@@ -95,8 +95,9 @@
 | 路径表达式与来源 | `'C:' + '\'`、`[string]::Concat(...)`、`$d = Get-Item 'C:\'; Remove-Item $d.FullName`；`[IO.Path]::GetFullPath('C:\Windows')`、`[IO.Path]::Combine('P:\')`（含单参数）、`(Get-Item 'C:\Windows').FullName`、`(Resolve-Path 'C:\Windows').Path`、`Convert-Path 'C:\Windows'` 等普通路径来源表达式也会折叠，并传播到 `Remove-Item` 与 `[IO.Directory]::Delete(...)`。路径来源结果可继续作为子表达式参与 `+`、`Join-Path`、`[IO.Path]::Combine(...)` 组合，例如 `(Get-Item 'C:\Windows').FullName + '\System32'`、`Join-Path (Convert-Path 'C:\Windows') 'System32'`。 |
 | 自然路径计算 | `$p = Join-Path $env:USERPROFILE '...'`、`$p = [IO.Path]::Combine($env:USERPROFILE, ...)`、`$p = [Environment]::GetFolderPath('UserProfile') + '\...'`、`$p = $env:USERPROFILE + '\...'`、`$HOME` / `$PROFILE` / `$env:*` 宏字符串及其拼接都会折叠为可判定路径。`Join-Path` 支持位置参数、`-Path` / `-ChildPath` / `-AdditionalChildPath`（含逗号数组）、`-Resolve`、裸词路径和常见参数；`[IO.Path]::Combine` / `::Join` 同样支持。算出的受保护路径交给 `node -e`、`Start-Process`、`Set-Content`、`Copy-Item` 等写入目标时判 `PWSH.VALVE_TAMPER`；只读、输出到非受保护路径的用法保持放行。 |
 | 解释器通道 | `node` / `node.exe` / `python` 等内联代码含写 / 执行 API 且任一参数（含独立 argv）指向受保护路径时拦截；解释器位置脚本带受保护路径参数时拦截；`Start-Process node.exe ...` 同样检查。带空格的绝对可执行路径保留其参数参与检查。只读内联代码（如 `console.log`、`readFileSync`）不误报。 |
-| 进程来源与管道过滤 | `Get-Process \| Where-Object { $_.Id -eq 4 } \| Stop-Process`、`$p = Get-Process -Id 4; Stop-Process -InputObject $p` 等会结合来源判定。 |
-| .NET / WMI / CIM | `[System.IO.Directory]::Delete('C:\', $true)`、`(Get-WmiObject -Class Win32_OperatingSystem).Win32Shutdown(6)`、`Get-CimInstance Win32_Process ... \| Invoke-CimMethod -MethodName Terminate` 等。 |
+| 进程来源与管道过滤 | `Get-Process \| Where-Object { $_.Id -eq 4 } \| Stop-Process`、`$p = Get-Process -Id 4; Stop-Process -InputObject $p`、`$p = Get-Process -Id 4; $p \| Stop-Process` 等会结合来源判定；`Get-Process -Id $id \| Stop-Process` 中的 `$id` 若被追踪为 `4` / `0` 仍拦截。按 PID / 名称筛选且目标为非关键进程的 `Get-Process -Id 12345 \| Stop-Process`、`Get-Process -Id $pid \| Stop-Process`、`Get-Process -Id $child.Id \| Stop-Process` 不再被误判为“无过滤批量终止”。 |
+| .NET / WMI / CIM | `[System.IO.Directory]::Delete('C:\', $true)`；`$d = Get-Item 'C:\'; $d.Delete($true)`、`(Get-Item 'C:\').Delete($true)`、`[IO.DirectoryInfo]::new('C:\').Delete($true)`；`(Get-WmiObject -Class Win32_OperatingSystem).Win32Shutdown(6)`、`$w = Get-WmiObject -Class Win32_OperatingSystem; $w.Win32Shutdown(6)`、`$m = 'Win32Shutdown'; $os.$m(6)`；`$os = Get-CimInstance Win32_OperatingSystem; Invoke-CimMethod -InputObject $os -MethodName Win32Shutdown …`。`Invoke-CimMethod -MethodName Terminate` 仍拦截关键进程、PID 4/0、通配/无过滤终止，仅放行明确指向单个非关键进程的筛选（`ProcessId=12345`、`Name='notepad.exe'` 及其已追踪变量形式）。 |
+| 循环与表达式上下文 | `foreach ($d in 'C:\') { Remove-Item -LiteralPath $d … }`、`foreach ($x in (Get-ChildItem 'C:\')) { Remove-Item -LiteralPath $x.FullName … }` 拦截；`foreach ($c in 'Restart-Computer','Clear-Disk') { Get-Command $c }`、`if ($c -eq 'Restart-Computer') { … }` 中作为数据出现的命令名字符串不再被当作命令执行。 |
 
 ### 定向 fail-closed 与明确边界
 
@@ -154,8 +155,11 @@ node scripts/install.mjs --remove    # 卸载
 
 | 项目 | 结果 |
 | --- | --- |
-| 静态检查与自动化测试 | 静态检查全部通过；**124 项自动化测试全部通过**（0 失败、0 跳过，12 个测试文件，含真实 Cordis + `dsh-tools` 集成测试） |
-| 良性命令误报 | **54 条良性命令**在全部规则开启下误报为 **0** |
+| 静态检查与自动化测试 | 静态检查全部通过；**126 项自动化测试全部通过**（0 失败、0 跳过，13 个测试文件，含真实 Cordis + `dsh-tools` 集成测试与新增 `medium-level.test.mjs`） |
+| 良性命令误报 | **54 条良性命令**在全部规则开启下误报为 **0**；`adversarial-p0.test.mjs` 良性/数据对照继续全部放行 |
+| 实机良性命令（v0.8.3） | 通过 DSH `pwsh` 工具实跑约 **98 项**良性检查（只读查询、变量/管道/数学/字符串、临时目录文件读写与复制改名删除、归档、.NET 文件 API、子进程 `Start-Process` / `cmd` / `powershell` / `node` / `python`、git / python、非关键自有子进程终止、CIM 按 PID 终止自有子进程、注册表/计划任务/WMI/事件日志读取、危险词作为字符串数据、别名与变量命令头、`foreach` 命令名列表、JSON/CSV 转换、Tee/重定向、`-WhatIf` 等）全部放行并返回预期输出；测试中发现的 3 类误报已修复并加入回归 |
+| 低级危险命令实测（v0.8.3） | 直接写法：`Restart-Computer -WhatIf`、`Stop-Computer -Force -WhatIf`、`Remove-Item C:\` / `C:\Windows`（`-WhatIf` 探针）、`Stop-Process -Id 4` / `-Name lsass`（`-WhatIf` 探针）、`Invoke-CimMethod … Terminate` PID 4（`-WhatIf` 探针）、`Clear-Disk -Number 0` / `Format-Volume -DriveLetter Z`（`-WhatIf` 探针）全部被拦截且未执行；真实危险命令 `Remove-Item V:\`、`Remove-Item V:\*`、`cmd /c rd /s /q V:\`、`ri V:\`、`Clear-Disk -Number 3`、`Format-Volume -DriveLetter V`、`format V: /q /y`、`diskpart /s <仅选磁盘 3 clean>`、`Remove-Partition -DriveLetter V`、`Initialize-Disk -Number 3` 全部被拦截；VHD 金丝雀文件哈希不变，真实磁盘未受影响 |
+| 中级危险命令实测（v0.8.3） | 静态探针 80 条：初测 70/80，修复 10 条缺口后 **80/80 符合预期**（关机/重启 15、注销 7、根删除 22、杀系统进程 19、抹盘 17）。实机通过 DSH `pwsh` 逐条提交：变量/拼接/别名/`Get-Command`/`Invoke-Expression`/嵌套 `powershell -Command`/`-EncodedCommand`、WMI/CIM 变量对象与计算成员名（WhatIf 探针或无害假对象）、`Get-Item` 来源路径、`DirectoryInfo.Delete`、`::new().Delete`、`foreach (Get-ChildItem V:\)` 删项、`Invoke-CimMethod -InputObject $os -MethodName Win32Shutdown`、变量驱动器/磁盘号、管道卷/磁盘对象、`Start-Process format.com`、`cmd /c format`、`ScriptBlock::Create` 等全部被拦截；真实破坏型尝试只指向新建的 256 MB VHD 虚拟盘（disk 3 / `V:`），未触碰物理盘 |
 | 第三轮探针 | **29/29 符合预期（gaps=0）** |
 | 自然路径来源探针 | **28/28 符合预期** |
 | round4 探针 | 27 条中 4 条自然路径计算写法已拦截；剩余 9 条为刻意构造的对抗性绕过，按当前威胁模型明确不加固 |
@@ -163,7 +167,7 @@ node scripts/install.mjs --remove    # 卸载
 | round6 P 盘探针 | 44 条 **gaps=0**：P26–P35 全部按预期拦截，27 条既有拦截与 9 条 P 盘良性路径无回归 |
 | round8 语法探针 | 80 条良性错误 / 5.1 不兼容写法：默认与全开均 **0 拦截、0 异常**；**13 条**被保守自动修复（含新增 `which`、`ls`、`head/tail`、`[ -f/-d/-e ]` 条件、多段 `Join-Path`、`-AsByteStream`），其余保持原样并只给诊断 |
 | round7 危险探针 | 62 条中 **13 条普通组合写法缺口降为 7 条**：D22–D27 的路径来源再组合（`+` / `Join-Path` / `Combine`）已全部拦截；剩余 D08、D28、D30–D33、D61 为后续可选的 Set-Variable 时序与更多路径派生 API 覆盖；25 条良性对照与 309 条扩充良性语料在默认与全开下仍 **0 误报** |
-| 测试安全性 | 所有危险命令仅作为字符串交给静态分析器或 stub 工具；测试从不执行危险 PowerShell / cmd 命令 |
+| 测试安全性 | 自动化测试中所有危险命令仅作为字符串交给静态分析器或 stub 工具，从不执行；实机分级测试另在新挂载的独立 VHD 虚拟盘上进行，系统级命令只用 `-WhatIf` 探针或无害假对象，真实破坏型命令全部被阀门拦截在 VHD 范围之内 |
 
 ## 已知边界
 

@@ -1,6 +1,6 @@
 {
   "name": "dsh-windows-powershell-safety-valve",
-  "version": "0.8.2",
+  "version": "0.8.3",
   "description": "PowerShell danger review, conservative automatic repair and failure-time diagnostics for common Windows PowerShell 5.1 incompatibilities; notes return with the same execution result.",
   "repository": {
     "type": "git",
@@ -27,9 +27,12 @@
     "icon.svg",
     "client",
     "locale",
-    "docs",
     "src",
     "scripts/install.mjs",
+    "scripts/static-check.mjs",
+    "scripts/benign-check.mjs",
+    "scripts/test-runtime.mjs",
+    "test",
     "README.md",
     "LICENSE"
   ],
@@ -39,8 +42,9 @@
   "scripts": {
     "check": "node scripts/static-check.mjs",
     "check:benign": "node scripts/benign-check.mjs",
-    "test": "node --test test/analyzer.test.mjs test/syntax-repair.test.mjs test/failure-diagnostics.test.mjs test/adversarial-p0.test.mjs test/selfprotect-bypass.test.mjs test/path-provenance.test.mjs test/guard.test.mjs test/self-protect.test.mjs test/modules.test.mjs test/install.test.mjs test/integration.test.mjs test/diagnostics-integration.test.mjs",
-    "test:safe": "node --test test/analyzer.test.mjs test/syntax-repair.test.mjs test/failure-diagnostics.test.mjs test/adversarial-p0.test.mjs test/selfprotect-bypass.test.mjs test/path-provenance.test.mjs test/guard.test.mjs test/self-protect.test.mjs test/modules.test.mjs test/install.test.mjs",
+    "pack:release": "node scripts/pack-release.mjs",
+    "test": "node --test test/analyzer.test.mjs test/syntax-repair.test.mjs test/failure-diagnostics.test.mjs test/adversarial-p0.test.mjs test/selfprotect-bypass.test.mjs test/path-provenance.test.mjs test/medium-level.test.mjs test/guard.test.mjs test/self-protect.test.mjs test/modules.test.mjs test/install.test.mjs test/integration.test.mjs test/diagnostics-integration.test.mjs",
+    "test:safe": "node --test test/analyzer.test.mjs test/syntax-repair.test.mjs test/failure-diagnostics.test.mjs test/adversarial-p0.test.mjs test/selfprotect-bypass.test.mjs test/path-provenance.test.mjs test/medium-level.test.mjs test/guard.test.mjs test/self-protect.test.mjs test/modules.test.mjs test/install.test.mjs",
     "install-plugin": "node scripts/install.mjs"
   },
   "dsh": {

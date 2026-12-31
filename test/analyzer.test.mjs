@@ -79,18 +79,14 @@ test('locale metadata files are valid JSON with matching titles', () => {
   assert.equal(en.meta.title, 'Windows PowerShell Safety Valve')
   assert.equal(zh.meta.title, 'Windows PowerShell 安全阀门')
   assert.ok(en.meta.description.length > 20 && zh.meta.description.length > 10)
-  // The DSH plugin detail page uses meta.detail; both locales point at the latest-only documents.
-  assert.equal(en.meta.detail, 'docs/DETAIL.md')
-  assert.equal(zh.meta.detail, 'docs/DETAIL.zh.md')
+  // Installation packages ship only runtime code, tests and the README. The plugin detail page
+  // falls back to the packaged README because no locale declares meta.detail.
+  assert.equal(en.meta.detail, undefined)
+  assert.equal(zh.meta.detail, undefined)
   const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
-  assert.equal(pkg.version, '0.8.2')
-  assert.ok(pkg.files.includes('docs'))
-  for (const doc of [en.meta.detail, zh.meta.detail]) {
-    const text = readFileSync(new URL('../' + doc, import.meta.url), 'utf8')
-    assert.ok(text.length > 500, `${doc} should be a substantive introduction`)
-    assert.ok(text.includes(`v${pkg.version}`), `${doc} should describe the current version`)
-    assert.ok(!/v0\.(?:6\.|7\.|8\.0\b)/.test(text), `${doc} must not keep older version introductions`)
-  }
+  assert.equal(pkg.version, '0.8.3')
+  assert.ok(!pkg.files.includes('docs'))
+  assert.ok(pkg.files.includes('test'))
 })
 
 test('default runtime module posture: only the 5 destructive core categories are enforced by default', () => {

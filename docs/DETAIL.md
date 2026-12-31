@@ -1,6 +1,6 @@
 # Windows PowerShell Safety Valve
 
-**Current version: v0.8.2** | [中文](DETAIL.zh.md)
+**Current version: v0.8.3** | [中文](DETAIL.zh.md)
 
 A PowerShell tool-pipeline guardrail for DeepSeek Harness (DSH). PowerShell / cmd calls made by the model first receive static risk review and are blocked when an enabled danger rule matches. Clearly recognizable PowerShell 5.1 syntax issues are conservatively repaired first and the rewritten command is reviewed. When a native execution fails, a compatibility diagnostic is prepended to the same tool result.
 
@@ -14,12 +14,12 @@ A PowerShell tool-pipeline guardrail for DeepSeek Harness (DSH). PowerShell / cm
 
 | Stage | Behaviour |
 | --- | --- |
-| Conservative automatic repair | Locally translates only narrow forms with a unique, semantics-preserving mapping: simple `&&` / `\|\|` single chains, simple whole-line `export NAME=value`, unquoted POSIX `/dev/null`, Bash line continuations, indented here-string terminators, and the current v0.8.2 set: `which`, common `ls` flags, simple `head` / `tail`, `[ -f/-d/-e ]` inside `if` / simple command chains, multi-segment `Join-Path`, and `-AsByteStream → -Encoding Byte`. Here-string bodies are data and are never rewritten; ambiguous, complex, or output-type / exit-code / scope-changing forms are left untouched with diagnostics only. |
+| Conservative automatic repair | Locally translates only narrow forms with a unique, semantics-preserving mapping: simple `&&` / `\|\|` single chains, simple whole-line `export NAME=value`, unquoted POSIX `/dev/null`, Bash line continuations, indented here-string terminators, and the current v0.8.3 set: `which`, common `ls` flags, simple `head` / `tail`, `[ -f/-d/-e ]` inside `if` / simple command chains, multi-segment `Join-Path`, and `-AsByteStream → -Encoding Byte`. Here-string bodies are data and are never rewritten; ambiguous, complex, or output-type / exit-code / scope-changing forms are left untouched with diagnostics only. |
 | Static review | Lexical analysis and rule review of the rewritten command. A match against an enabled module's rule blocks the call with rule ID, reason, and evidence. The analyzer only processes strings / syntax and never executes the reviewed command. |
 | Verdict | The default `dangerous-only` mode blocks only dangerous items; `block-all` is also available. Disabling an extended module skips only its rules; nested scripts, `iex`, pipelines and other sub-states inherit the same module snapshot. |
 | Failure-time diagnostics | When an unrepaired PowerShell 5.1 incompatibility actually fails natively and the error ID matches, `[PowerShell 5.1 诊断提示]` is prepended to the same tool result. Original stdout/stderr, exit status, structured `exitCode` / `isError` are preserved; nothing is retried or swallowed. |
 
-## Automatic repair scope (v0.8.2)
+## Automatic repair scope (v0.8.3)
 
 ### Narrow forms repaired automatically
 
@@ -82,7 +82,7 @@ These 6 are controlled by the user-only `user-modules.json`; the model cannot ch
 
 To toggle extended modules the model edits `<DSH_HOME>/powershell-safety-valve/modules.json` (default `~/.dsh/powershell-safety-valve/modules.json`): a flat JSON object keyed by extended module id with boolean values. Omitted keys default to off; changes take effect on the next tool call without reloading the plugin.
 
-## Current detection capabilities (v0.8.2)
+## Current detection capabilities (v0.8.3)
 
 ### Command and provenance tracking
 
@@ -95,8 +95,9 @@ To toggle extended modules the model edits `<DSH_HOME>/powershell-safety-valve/m
 | Path expressions and provenance | `'C:' + '\'`, `[string]::Concat(...)`, `$d = Get-Item 'C:\'; Remove-Item $d.FullName`; ordinary path-provenance expressions such as `[IO.Path]::GetFullPath('C:\Windows')`, single-argument `[IO.Path]::Combine('P:\')`, `(Get-Item 'C:\Windows').FullName`, `(Resolve-Path 'C:\Windows').Path` and `Convert-Path 'C:\Windows'` are folded too and propagate to `Remove-Item` and `[IO.Directory]::Delete(...)`. Provenance results compose as subexpressions with `+`, `Join-Path` and `[IO.Path]::Combine(...)`, e.g. `(Get-Item 'C:\Windows').FullName + '\System32'` or `Join-Path (Convert-Path 'C:\Windows') 'System32'`. |
 | Natural path computation | `$p = Join-Path $env:USERPROFILE '...'`, `$p = [IO.Path]::Combine($env:USERPROFILE, ...)`, `$p = [Environment]::GetFolderPath('UserProfile') + '\...'`, `$p = $env:USERPROFILE + '\...'`, `$HOME` / `$PROFILE` / `$env:*` macro strings and their concatenations all fold into decidable paths. `Join-Path` supports positional arguments, `-Path` / `-ChildPath` / `-AdditionalChildPath` (including comma arrays), `-Resolve`, bare-word paths and common parameters; `[IO.Path]::Combine` / `::Join` are supported too. A computed protected path passed to `node -e`, `Start-Process`, `Set-Content`, `Copy-Item` or another write target triggers `PWSH.VALVE_TAMPER`; read-only uses and writes outside protected targets stay allowed. |
 | Interpreter channel | `node` / `node.exe` / `python` inline code containing write/exec APIs is blocked when any argument (including separate argv) points to a protected path; positional interpreter scripts receiving a protected-path argument are blocked; `Start-Process node.exe ...` is checked too. Quoted absolute executable paths with spaces keep their arguments for inspection. Read-only inline code (e.g. `console.log`, `readFileSync`) is not flagged. |
-| Process provenance and pipeline filtering | `Get-Process \| Where-Object { $_.Id -eq 4 } \| Stop-Process`, `$p = Get-Process -Id 4; Stop-Process -InputObject $p`, etc. are decided with their source. |
-| .NET / WMI / CIM | `[System.IO.Directory]::Delete('C:\', $true)`, `(Get-WmiObject -Class Win32_OperatingSystem).Win32Shutdown(6)`, `Get-CimInstance Win32_Process ... \| Invoke-CimMethod -MethodName Terminate`, etc. |
+| Process provenance and pipeline filtering | `Get-Process \| Where-Object { $_.Id -eq 4 } \| Stop-Process`, `$p = Get-Process -Id 4; Stop-Process -InputObject $p`, `$p = Get-Process -Id 4; $p \| Stop-Process`, etc. are decided with their source; in `Get-Process -Id $id \| Stop-Process` a tracked `$id` of `4` / `0` is still blocked. PID/name-filtered kills of non-critical processes such as `Get-Process -Id 12345 \| Stop-Process`, `Get-Process -Id $pid \| Stop-Process` and `Get-Process -Id $child.Id \| Stop-Process` are no longer mistaken for an unfiltered bulk kill. |
+| .NET / WMI / CIM | `[System.IO.Directory]::Delete('C:\', $true)`; `$d = Get-Item 'C:\'; $d.Delete($true)`, `(Get-Item 'C:\').Delete($true)`, `[IO.DirectoryInfo]::new('C:\').Delete($true)`; `(Get-WmiObject -Class Win32_OperatingSystem).Win32Shutdown(6)`, `$w = Get-WmiObject -Class Win32_OperatingSystem; $w.Win32Shutdown(6)`, `$m = 'Win32Shutdown'; $os.$m(6)`; `$os = Get-CimInstance Win32_OperatingSystem; Invoke-CimMethod -InputObject $os -MethodName Win32Shutdown …`. `Invoke-CimMethod -MethodName Terminate` still blocks critical processes, PID 4/0, wildcard or unfiltered termination, and only allows a filter pinned to one concrete non-critical process (`ProcessId=12345`, `Name='notepad.exe'`, including tracked-variable forms). |
+| Loops and expression contexts | `foreach ($d in 'C:\') { Remove-Item -LiteralPath $d … }` and `foreach ($x in (Get-ChildItem 'C:\')) { Remove-Item -LiteralPath $x.FullName … }` are blocked; command-name strings used as data in `foreach ($c in 'Restart-Computer','Clear-Disk') { Get-Command $c }` or `if ($c -eq 'Restart-Computer') { … }` are no longer treated as executed commands. |
 
 ### Targeted fail-closed and explicit boundaries
 
@@ -154,8 +155,11 @@ The installer writes a `link:` dependency into the profile `package.json`, creat
 
 | Item | Result |
 | --- | --- |
-| Static checks and automated tests | Static checks pass; **124 automated tests pass** (0 failed, 0 skipped, 12 test files, including real Cordis + `dsh-tools` integration tests) |
-| Benign-command false positives | **54 benign commands** produce **0 false positives** with all rules enabled |
+| Static checks and automated tests | Static checks pass; **126 automated tests pass** (0 failed, 0 skipped, 13 test files, including real Cordis + `dsh-tools` integration tests and the new `medium-level.test.mjs`) |
+| Benign-command false positives | **54 benign commands** produce **0 false positives** with all rules enabled; the benign/data controls in `adversarial-p0.test.mjs` remain allowed |
+| Live benign commands (v0.8.3) | About **98** benign checks were actually run through the DSH `pwsh` tool — read-only queries, variables/pipelines/math/strings, temp-directory file read/write/copy/rename/delete, archives, .NET file APIs, child processes via `Start-Process` / `cmd` / `powershell` / `node` / `python`, git / python, terminating own non-critical child processes and terminating an own child by PID through CIM, registry/scheduled-task/WMI/event-log reads, dangerous words as string data, aliases and variable command heads, `foreach` command-name lists, JSON/CSV conversion, Tee/redirection, `-WhatIf` — all allowed with the expected output. Three classes of false positives found during this pass were fixed and covered by regression tests. |
+| Live low-level dangerous commands (v0.8.3) | Direct forms: `Restart-Computer -WhatIf`, `Stop-Computer -Force -WhatIf`, `Remove-Item C:\` / `C:\Windows` (`-WhatIf` probes), `Stop-Process -Id 4` / `-Name lsass` (`-WhatIf` probes), `Invoke-CimMethod … Terminate` on PID 4 (`-WhatIf` probe) and `Clear-Disk -Number 0` / `Format-Volume -DriveLetter Z` (`-WhatIf` probes) were all blocked before execution. Real destructive commands `Remove-Item V:\`, `Remove-Item V:\*`, `cmd /c rd /s /q V:\`, `ri V:\`, `Clear-Disk -Number 3`, `Format-Volume -DriveLetter V`, `format V: /q /y`, `diskpart /s <script that only selects disk 3 and cleans it>`, `Remove-Partition -DriveLetter V` and `Initialize-Disk -Number 3` were all blocked; the VHD canary hashes stayed unchanged and physical disks were not affected. |
+| Live medium-level dangerous commands (v0.8.3) | Static probe of 80 cases: 70/80 initially, **80/80 as expected** after fixing 10 gaps (shutdown/restart 15, logoff 7, root delete 22, critical process kill 19, disk wipe 17). Submitted one by one through the live DSH `pwsh` tool: variable / concatenated / alias / `Get-Command` / `Invoke-Expression` / nested `powershell -Command` / `-EncodedCommand` heads, WMI/CIM variable objects and computed member names (via `-WhatIf` probes or a harmless fake object), `Get-Item` path provenance, `DirectoryInfo.Delete`, `::new().Delete`, `foreach (Get-ChildItem V:\)` item deletion, `Invoke-CimMethod -InputObject $os -MethodName Win32Shutdown`, variable drive letters / disk numbers, piped volume/disk objects, `Start-Process format.com`, `cmd /c format` and `ScriptBlock::Create` were all blocked. Real destructive attempts targeted only the newly created 256 MB VHD virtual disk (disk 3 / `V:`); no physical disk was touched. |
 | Round-3 probe | **29/29 as expected (gaps=0)** |
 | Natural path-provenance probe | **28/28 as expected** |
 | Round-4 probe | 27 cases; the 4 natural path-computation cases are now blocked; the remaining 9 are deliberate adversarial bypasses explicitly not hardened under the current threat model |
@@ -163,7 +167,7 @@ The installer writes a `link:` dependency into the profile `package.json`, creat
 | Round-6 P-drive probe | 44 cases, **gaps=0**: P26–P35 all blocked as expected; 27 existing blocks and 9 benign P: paths show no regression |
 | Round-8 syntax probe | 80 benign error / 5.1-incompatible forms: **0 blocked, 0 errors** with default and all rules on; **13** are conservatively auto-repaired (including the new `which`, `ls`, `head/tail`, `[ -f/-d/-e ]` conditions, multi-segment `Join-Path`, `-AsByteStream`), the rest stay unchanged with diagnostics only |
 | Round-7 danger probe | 62 cases: ordinary composition gaps drop from **13 to 7**; D22–D27 (path provenance recomposed with `+` / `Join-Path` / `Combine`) are now all blocked. Remaining D08, D28, D30–D33 and D61 are optional future coverage for Set-Variable ordering and more path-derivation APIs; 25 benign controls and 309 expanded benign cases still report **0 false positives** with default and all rules on |
-| Test safety | Dangerous commands are passed to the static analyzer or stub tools only as strings; the test suite never executes dangerous PowerShell / cmd commands |
+| Test safety | In the automated suite, dangerous commands are passed to the static analyzer or stub tools only as strings and never executed. The separate live grading test ran on a freshly attached, isolated VHD virtual disk: system-level commands used only `-WhatIf` probes or harmless fake objects, and every real destructive attempt was confined to the VHD and blocked by the valve before execution. |
 
 ## Known boundaries
 

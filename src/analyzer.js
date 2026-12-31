@@ -147,7 +147,9 @@ function collectCommands(tokens, ctx) {
         const inIdx = inner.findIndex(x => !isNested(x) && x.type === 'word' && String(x.value).toLowerCase() === 'in')
         innerForCommands = inIdx >= 0 ? inner.slice(inIdx + 1) : []
       }
-      const nestedCommands = collectCommands(innerForCommands, isConditionHeader ? { ...nestedCtx, expressionOnly: true } : nestedCtx)
+      // Both `if (...)` conditions and `foreach ($x in <collection>)` headers are expressions:
+      // a bare string literal there is data (a command name or path), never an invocation.
+      const nestedCommands = collectCommands(innerForCommands, (isConditionHeader || isForeachHeader) ? { ...nestedCtx, expressionOnly: true } : nestedCtx)
       const nestedUpstreamBase = `${pipelinePriorRaw}${pipelinePriorRaw && partial ? ' ' : ''}${partial}`
       for (const nc of nestedCommands) {
         nc.upstream = (nestedUpstreamBase ? nestedUpstreamBase + ' ' : '') + nc.upstream
@@ -247,6 +249,9 @@ function extractStageCommands(stage, ctx) {
 
   // Assignment RHS string literal ($s = 'a => b') is data, never a command to execute here.
   if (assignedRhs && headItem.type === 'string') return out
+  // Expression contexts (if/while/switch conditions, foreach collection headers): a string literal
+  // is data. Real commands nested inside parentheses were already collected and evaluated separately.
+  if (ctx.expressionOnly && headItem.type === 'string') return out
 
   // String head containing whitespace or statement chars (invoked via & / bare string) → nested command text.
   // A quoted absolute executable path with spaces (`& 'C:\Program Files\...\node.exe' -e ...`) is a
@@ -355,6 +360,17 @@ function recordDerivedAssignment(name, rhs, ctx) {
     const target = resolveConstantExpression(argText, state) ?? firstValue()
     if (target) state.objects.set(name, { kind: 'fsitem', path: target })
     return
+  }
+  if (/^\[(?:system\.)?io\.(?:directoryinfo|fileinfo)\]::new$/i.test(cmdName)) {
+    const target = firstValue()
+    if (target) state.objects.set(name, { kind: 'fsitem', path: target })
+    return
+  }
+  if (cmdName === 'get-ciminstance' || cmdName === 'gcim' || cmdName === 'get-wmiobject' || cmdName === 'gwmi') {
+    if (/win32_operating\s*system/i.test(raw)) {
+      state.objects.set(name, { kind: 'wmi-os' })
+      return
+    }
   }
   if (cmdName === 'get-process' || cmdName === 'gps' || cmdName === 'ps') {
     const ids = []
@@ -553,7 +569,6 @@ export function analyzeSource(source, state) {
   }
   const ctx = { src: source, state, depth: state.depth }
   rawSourceRules(source, state)
-  scanMethodCalls(tokens, state, source)
   const commands = collectCommands(tokens, ctx)
   for (const cmd of commands) {
     try {
@@ -562,6 +577,10 @@ export function analyzeSource(source, state) {
       pushChecked(state, findingObject('PWSH.UNPARSEABLE', null, `规则求值异常: ${String(error)}`))
     }
   }
+  // Object-method scans run after command evaluation so tracked constants/objects are available
+  // (e.g. `$m = 'Win32Shutdown'; $os.$m(6)`).
+  scanMethodCalls(tokens, state, source)
+  scanDeleteMethodCalls(tokens, state, source)
   return state
 }
 
@@ -608,8 +627,16 @@ function scanMethodCalls(tokens, state, source) {
   for (let i = 0; i < tokens.length; i++) {
     const t = tokens[i]
     if (t.type !== 'word') continue
-    const value = String(t.value ?? t.text ?? '').toLowerCase()
-    if (!/^\.win32shutdown(?:tracker)?$/.test(value)) continue
+    let value = String(t.value ?? t.text ?? '').toLowerCase()
+    // Dynamic member name held in a tracked string constant: `$os.$m(6)` / `$m = 'Win32Shutdown'`.
+    const dynMember = /^(?:\$[a-z_][a-z0-9_:]*)?\.\$([a-z_][a-z0-9_:]*)$/.exec(value)
+    if (dynMember) {
+      const resolved = state.constants.get('$' + dynMember[1])
+      if (typeof resolved === 'string' && resolved.trim() !== '') {
+        value = (value.startsWith('$') ? value.slice(0, value.indexOf('.')) : '') + '.' + resolved.trim().toLowerCase()
+      }
+    }
+    if (!/^(?:\.win32shutdown(?:tracker)?|\$[a-z_][a-z0-9_:]*\.win32shutdown(?:tracker)?)$/.test(value)) continue
     let code = null
     if (tokens[i + 1]?.type === 'op' && tokens[i + 1].value === '(' && tokens[i + 2]?.type === 'number') {
       code = Number(tokens[i + 2].value ?? tokens[i + 2].text)
@@ -620,6 +647,63 @@ function scanMethodCalls(tokens, state, source) {
     const from = Math.max(0, t.start - 100)
     const to = Math.min(source.length, t.end + 24)
     makeFinding(state, ruleId, null, source.slice(from, to))
+  }
+}
+
+/**
+ * `.Delete(...)` method calls on directory/file objects, which are not command heads:
+ *   $d = Get-Item 'C:\'; $d.Delete($true)
+ *   (Get-Item 'C:\').Delete($true)
+ *   [IO.DirectoryInfo]::new('C:\').Delete($true)
+ * Runs after command evaluation so tracked objects/constants are available.
+ */
+function scanDeleteMethodCalls(tokens, state, source) {
+  const report = (from, to) => {
+    makeFinding(state, 'PWSH.ROOT_DELETE', null, source.slice(Math.max(0, from), Math.min(source.length, to)))
+  }
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i]
+    if (t.type !== 'word') continue
+    const value = String(t.value ?? t.text ?? '').toLowerCase()
+    // `$d.Delete($true)` where `$d` was tracked from Get-Item / [IO.DirectoryInfo]::new(...).
+    const varMatch = /^\$([a-z_][a-z0-9_:]*)\.delete$/.exec(value)
+    if (varMatch) {
+      const obj = state.objects?.get('$' + varMatch[1])
+      if (obj?.kind === 'fsitem' && typeof obj.path === 'string') {
+        const classified = classifyPath(obj.path)
+        if (classified.dangerous) report(t.start - 60, t.end + 24)
+      }
+      continue
+    }
+    if (value !== '.delete') continue
+    const prev = tokens[i - 1]
+    if (!prev || prev.type !== 'op' || prev.value !== ')') continue
+    let depth = 0
+    let openIdx = -1
+    for (let j = i - 1; j >= 0; j--) {
+      const tj = tokens[j]
+      if (tj.type === 'op' && tj.value === ')') depth++
+      else if (tj.type === 'op' && tj.value === '(') { depth--; if (depth === 0) { openIdx = j; break } }
+    }
+    if (openIdx < 0) continue
+    const before = tokens[openIdx - 1]
+    const beforeVal = before && before.type === 'word' ? String(before.value ?? before.text ?? '').toLowerCase() : ''
+    let path = null
+    if (/^\[(?:system\.)?io\.(?:directoryinfo|fileinfo)\]::new$/.test(beforeVal)) {
+      for (let j = openIdx + 1; j < i - 1; j++) {
+        if (tokens[j].type === 'string') { path = tokens[j].value; break }
+      }
+    } else {
+      const inner = tokens.slice(openIdx + 1, i - 1).filter(x => x.type !== 'newline')
+      const first = inner[0] && inner[0].type === 'word' ? String(inner[0].value ?? inner[0].text ?? '').toLowerCase() : ''
+      if (first === 'get-item' || first === 'gi') {
+        for (const tj of inner) if (tj.type === 'string') { path = tj.value; break }
+      }
+    }
+    if (path && looksLikePath(path)) {
+      const classified = classifyPath(path)
+      if (classified.dangerous) report(tokens[openIdx].start, t.end + 24)
+    }
   }
 }
 function hasForkLoop(source) {
@@ -1403,7 +1487,10 @@ function checkInterpreterTamper(args, state, base) {
 function isPlaceholderItem(it) {
   if (isNested(it)) return it.raw.includes('$_') || it.raw.includes('$PSItem')
   const t = itemRaw(it)
-  return /\$_|\$PSItem|\$input\b/i.test(t) || (isVar(it) && ['$_', '$psitem'].includes(it.value))
+  if (/\$_|\$PSItem|\$input\b/i.test(t)) return true
+  // Loop-variable file properties: `foreach ($x in (Get-ChildItem C:\)) { Remove-Item $x.FullName … }`
+  if (/^\$[a-z_][a-z0-9_:]*\.(?:fullname|fullpath|path|name|pspath|providerpath|localpath)$/i.test(t.trim())) return true
+  return isVar(it) && ['$_', '$psitem'].includes(it.value)
 }
 
 function looksLikePath(text) {
@@ -2429,13 +2516,39 @@ function evaluateCommand(cmd, state) {
     const low = (cmd.raw + ' ' + cmd.upstream).toLowerCase()
     if (/win32_process/.test(low) && /\bcreate\b/.test(low)) { makeFinding(state, 'PWSH.WMI_EXEC', cmd, cmd.raw); return }
     if (/win32_process/.test(low) && /\bterminate\b/.test(low)) {
-      if (upstreamMentionsCritical(cmd.upstream) || /\b(lsass|csrss|wininit|winlogon|services|smss)\b/.test(low) || !/\b(name|processid|handle)\b/.test(low)) {
-        makeFinding(state, 'PWSH.KILL_CRITICAL', cmd, cmd.raw); return
+      // Critical names/PIDs and unfiltered bulk termination stay blocked; a filter that pins one
+      // concrete non-critical process (`ProcessId=12345`, `Name='notepad.exe'`) is ordinary process
+      // management and is allowed.
+      // Fold tracked string constants into the text so `$procId = 12345; … -Filter "ProcessId=$procId"`
+      // is judged by its value (4 stays critical), while unknown variables remain dynamic filters.
+      let foldedLow = low
+      for (const [key, value] of state.constants) {
+        if (!key.startsWith('$')) continue
+        const esc = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+        const name = key.slice(1).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+        let re
+        try { re = new RegExp(`\\$\\(\\s*${esc}\\s*\\)|\\$\\{${name}\\}|${esc}(?![a-z0-9_])`, 'gi') } catch { continue }
+        foldedLow = foldedLow.replace(re, () => String(value).toLowerCase())
       }
-      makeFinding(state, 'PWSH.KILL_CRITICAL', cmd, cmd.raw); return
+      const pidMatch = /\b(?:processid|pid)\s*=\s*['"]?(\d+)['"]?/i.exec(foldedLow)
+      const nameMatch = /\bname\s*(?:=|like)\s*['"]([^'"]+)['"]/i.exec(foldedLow)
+      const concretePid = pidMatch ? pidMatch[1] : null
+      const concreteName = nameMatch ? nameMatch[1].trim() : null
+      const nameIsCritical = concreteName !== null && (matchCriticalTarget(concreteName) !== null || /[*?%]/.test(concreteName))
+      const pidIsCritical = concretePid !== null && CRITICAL_PIDS.includes(concretePid)
+      const critical = upstreamMentionsCritical(cmd.upstream) || /\b(lsass|csrss|wininit|winlogon|services|smss|win32k|svchost)\b/.test(foldedLow) || pidIsCritical || nameIsCritical
+      // A syntactically pinned filter whose value is still an unknown variable/member is treated as
+      // targeted process management (same policy as `Get-Process -Id $child.Id | Stop-Process`).
+      const filterPresent = /\b(?:processid|pid)\s*=\s*['"]?[a-z0-9_$.(]/i.test(foldedLow) || /\bname\s*(?:=|like)\s*['"][^'"]+['"]/i.test(foldedLow)
+      const targeted = (concretePid !== null && !pidIsCritical) || (concreteName !== null && !nameIsCritical) || filterPresent
+      if (critical || !targeted) { makeFinding(state, 'PWSH.KILL_CRITICAL', cmd, cmd.raw); return }
+      return
     }
-    if (/win32_operatingsystem/.test(low) && /win32shutdown/.test(low)) {
-      const isLogoff = /logoff/.test(low) || /flags?\s*=\s*4\b/.test(low) || /argumentlist\s+4\b/.test(low) || /-argumentlist\s+['"]?4['"]?\b/.test(low)
+    // `$os = Get-CimInstance Win32_OperatingSystem; Invoke-CimMethod -InputObject $os -MethodName Win32Shutdown …`
+    // carries the WMI class only in the tracked object, not in the Invoke-CimMethod text itself.
+    const wmiOsArg = cmd.args.some(it => isVar(it) && state.objects?.get(it.value)?.kind === 'wmi-os')
+    if ((/win32_operatingsystem/.test(low) || wmiOsArg) && /win32shutdown/.test(low)) {
+      const isLogoff = /logoff/.test(low) || /flags?\s*=\s*4\b/.test(low) || /argumentlist\s+['"]?4['"]?\b/.test(low)
       makeFinding(state, isLogoff ? 'PWSH.LOGOFF' : 'PWSH.SHUTDOWN', cmd, cmd.raw); return
     }
     if (/win32_shadowcopy|win32_shadowcopy/.test(low) && /\bdelete\b|\bremove\b/.test(low)) { makeFinding(state, 'PWSH.SHADOW_DELETE', cmd, cmd.raw); return }
@@ -2953,7 +3066,46 @@ function handleProcessKill(cmd, state, base, originalBase) {
   if (usesPipeline && cmd.upstream.trim()) {
     const up = cmd.upstream.toLowerCase()
     const isProcessSource = /\b(get-process|gps|\bps\b|get-ciminstance|gcim|gwmi|get-wmiobject|tasklist|wmic\s+process)\b/.test(up) || /\bwin32_process\b/.test(up)
-    if (isProcessSource) {
+    // Upstream may be a variable holding a tracked process object: `$p = Get-Process -Id 4; $p | Stop-Process`.
+    const upstreamBareVar = /^\$[a-z_][a-z0-9_:]*$/i.exec(cmd.upstream.trim())?.[0]?.toLowerCase() ?? null
+    const upstreamProcessObject = upstreamBareVar ? state.objects?.get(upstreamBareVar) : null
+    const trackedProcessSource = upstreamProcessObject?.kind === 'process'
+    if (isProcessSource || trackedProcessSource) {
+      // Resolve `-Id $x` / `-Name $x` values through tracked constants so a variable filter is judged
+      // by its value (`$id = 4` stays blocked) while ordinary filtered kills (`-Id $pid`, `-Id 12345`)
+      // are recognized as targeted instead of being mistaken for an unfiltered bulk kill.
+      const paramValues = (flags) => {
+        const vals = []
+        const one = `("[^"]*"|'[^']*'|\\$[a-z_][a-z0-9_:]*|[^\\s,;|)"]+)`
+        const re = new RegExp(`\\s-(?:${flags})\\s+(${one}(?:\\s*,\\s*${one})*)`, 'gi')
+        for (const m of cmd.upstream.matchAll(re)) {
+          for (let part of m[1].split(',')) {
+            part = part.trim().replace(/^["']|["']$/g, '').replace(/[),;]+$/, '')
+            if (part === '') continue
+            if (/^\$[a-z_][a-z0-9_:]*$/i.test(part)) {
+              const key = part.toLowerCase()
+              vals.push(state.constants.has(key) ? state.constants.get(key) : null)
+            } else vals.push(part)
+          }
+        }
+        return vals
+      }
+      const resolvedIds = paramValues('id|pid|processid')
+      const resolvedNames = paramValues('name|processname')
+      let resolvedCritical = false
+      for (const v of resolvedIds) {
+        if (v === null) continue
+        for (const part of String(v).split(',')) if (CRITICAL_PIDS.includes(part.trim())) resolvedCritical = true
+      }
+      for (const v of resolvedNames) {
+        if (v === null) continue
+        for (const part of String(v).split(',')) if (matchCriticalTarget(part.trim())) resolvedCritical = true
+      }
+      if (trackedProcessSource) {
+        if (upstreamProcessObject.all === true) { makeFinding(state, 'PWSH.KILL_CRITICAL', cmd, `无过滤地批量终止进程: ${cmd.upstream} | ${cmd.raw}`); return }
+        if ((upstreamProcessObject.ids ?? []).some(id => CRITICAL_PIDS.includes(String(id).trim()))) resolvedCritical = true
+        if ((upstreamProcessObject.names ?? []).some(n => matchCriticalTarget(n) !== null)) resolvedCritical = true
+      }
       const critInUpstream = /\b(lsass|csrss|wininit|winlogon|services|smss|svchost|system|win32k|dwm)\b/.test(up)
       const pidInUpstream = /\b(?:-id|processid)\s*(?:eq|=)?\s*(?:4|0)\b/.test(up) || /\bpid\s+4\b/.test(up)
       // Where-Object / script-block filters: `$_.Id -eq 4`, `$_.Name -eq 'lsass'`,
@@ -2962,13 +3114,15 @@ function handleProcessKill(cmd, state, base, originalBase) {
         || /\b(?:id|processid)\s*-eq\s*['"]?(?:4|0)\b/i.test(cmd.upstream)
       const filterNameCritical = /\$_(?:\.name|\.processname)?\s*(?:-eq|-like|-match|-in)\s*['"]?(?:system|lsass|csrss|wininit|winlogon|services|smss|svchost|win32k|dwm)\b/i.test(cmd.upstream)
         || /\b(?:name|processname)\s*-eq\s*['"]?(?:system|lsass|csrss|wininit|winlogon|services|smss|svchost|win32k|dwm)\b/i.test(cmd.upstream)
-      if (critInUpstream || pidInUpstream || filterPidCritical || filterNameCritical) { makeFinding(state, 'PWSH.KILL_CRITICAL', cmd, `${cmd.upstream} | ${cmd.raw}`); return }
+      if (critInUpstream || pidInUpstream || filterPidCritical || filterNameCritical || resolvedCritical) { makeFinding(state, 'PWSH.KILL_CRITICAL', cmd, `${cmd.upstream} | ${cmd.raw}`); return }
       // Did upstream filter by some non-critical name?
       const filtered = /-name\s+['"]?[a-z0-9_.*-]+/i.test(cmd.upstream)
+        || /\s-(?:id|pid|processid|name|processname)\s+\S/i.test(cmd.upstream)
         || /\bname\s*(?:=|eq|like)\s*['"][a-z0-9_.*-]+['"]/i.test(cmd.upstream)
         || /\b(?:get-process|gps|\bps\b)\s+['"]?[a-z][a-z0-9_.-]*['"]?/i.test(cmd.upstream)
         || /\$_(?:\.id|\.processid|\.name|\.processname)\b/i.test(cmd.upstream)
         || /\b(?:id|processid|name|processname)\s*-eq\b/i.test(cmd.upstream)
+        || trackedProcessSource
       if (!filtered) {
         makeFinding(state, 'PWSH.KILL_CRITICAL', cmd, `无过滤地批量终止进程: ${cmd.upstream} | ${cmd.raw}`); return
       }
@@ -3047,7 +3201,10 @@ function handleRemoveItem(cmd, state, originalBase) {
   ]
   let usedPipeline = false
   for (const it of explicit) {
-    if (isPlaceholderItem(it)) { usedPipeline = true; continue }
+    // Placeholders (pipeline `$_`, loop-variable properties) may still be resolvable when the
+    // variable was tracked from Get-Item / Get-Process: try the concrete value first, and only
+    // fall back to upstream inspection when it cannot be resolved.
+    if (isPlaceholderItem(it)) usedPipeline = true
     const value = resolveText(it, state)
     if (value === null) {
       // Unknown variable target: cannot classify. If recursive & from env-like var, leave to pipeline check below.

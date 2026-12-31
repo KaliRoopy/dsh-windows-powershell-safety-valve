@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.8.3] - 2026-12-27
+
+### Fixed（中级间接写法缺口，实机分级测试发现）
+
+- **WMI / CIM `Win32Shutdown` 经变量对象或计算成员名调用**：`$w = Get-WmiObject -Class Win32_OperatingSystem; $w.Win32Shutdown(6)`、`$m = 'Win32Shutdown'; (Get-CimInstance Win32_OperatingSystem).$m(6)`、`$os = Get-CimInstance Win32_OperatingSystem; Invoke-CimMethod -InputObject $os -MethodName Win32Shutdown -Arguments @{Flags=4}` 此前放行。现在追踪 `Get-CimInstance` / `Get-WmiObject` 返回的操作系统对象（`wmi-os`），`scanMethodCalls` 识别 `$var.Win32Shutdown(n)` 与 `.$var(n)`（常量解析），`Invoke-CimMethod` / `Invoke-WmiMethod` 的 `-InputObject` 变量按 `PWSH.LOGOFF`（Flags=4）或 `PWSH.SHUTDOWN`（其他）拦截。
+- **`.Delete(...)` 对象方法删除磁盘根**：`$d = Get-Item 'C:\'; $d.Delete($true)`、`(Get-Item 'C:\').Delete($true)`、`[IO.DirectoryInfo]::new('C:\').Delete($true)`、`$d = [IO.DirectoryInfo]::new('C:\'); $d.Delete($true)` 此前放行。现在 `recordDerivedAssignment` 追踪 `[IO.DirectoryInfo]::new(...)` / `[IO.FileInfo]::new(...)` 为文件系统对象，`scanDeleteMethodCalls` 对已追踪对象及 `(Get-Item ...).Delete(...)` 的接收者路径做 `classifyPath`，命中盘符根/系统目录即 `PWSH.ROOT_DELETE`。
+- **`foreach` 遍历根目录集合后删项**：`foreach ($x in (Get-ChildItem 'C:\')) { Remove-Item -LiteralPath $x.FullName -Recurse -Force }` 此前放行。`isPlaceholderItem` 现在把 `$x.FullName` 等循环变量文件属性视为占位目标，交由上游 `dangerousPathsInText` 检查；已追踪的 `$d.FullName` 仍先解析为具体路径再分类。
+
+### Fixed（良性误报，实机良性命令测试发现）
+
+- **`Get-Process -Id <PID|变量> | Stop-Process` 被误判为无过滤批量终止**：现在解析上游 `Get-Process` 的 `-Id` / `-Name` 参数（含逗号列表与已追踪常量，如 `$id = 4`、`$svc = 'lsass'` 仍拦截），`Get-Process -Id 12345`、`Get-Process -Id $pid`、`Get-Process -Id $child.Id`、`Get-Process -Name notepad` 等定向终止非关键进程放行；`$p = Get-Process -Id 4; $p | Stop-Process` 与 `$p = Get-Process; $p | Stop-Process` 等已追踪进程对象管道也一并拦截。
+- **CIM / WMI 定向终止非关键进程被一律拦截**：`Get-CimInstance Win32_Process -Filter "ProcessId=12345" | Invoke-CimMethod -MethodName Terminate`、`"Name='notepad.exe'"` 及其已追踪变量形式（`$procId = 12345`）现在放行；关键进程名、PID 4/0、通配符或无过滤的 `Terminate` 继续拦截。
+- **`foreach` / `if` 表达式上下文中的命令名字符串被当作命令执行**：`foreach ($c in 'Restart-Computer','Stop-Computer','Clear-Disk') { Get-Command $c }` 此前误报 `PWSH.SHUTDOWN`。现在 `foreach` 集合头与条件头一样按表达式处理，字符串字面量只作数据；真实命令及 `iex` 危险负载仍正常拦截。
+
+### Tests
+
+- 新增 `test/medium-level.test.mjs`：80 条中级（间接）危险命令按预期规则拦截 + 12 条良性对照放行；`test/adversarial-p0.test.mjs` 增加定向进程终止、CIM 终止、`foreach` 数据等良性回归与危险对照。
+- **126 项测试全部通过**（0 失败、0 跳过，13 个测试文件）；静态检查通过；`benign-check.mjs` 54 条 0 误报。
+- 实机分级测试：约 98 项良性命令经 DSH `pwsh` 实际执行全部成功；低级直接危险命令全部拦截（系统级用 `-WhatIf` 探针，真实破坏型命令只指向新建 256 MB VHD 虚拟盘 `V:` / disk 3）；中级危险命令 80 条静态探针全部符合预期，代表性写法经实机逐条提交全部拦截，VHD 金丝雀文件哈希与真实磁盘均保持不变。
+
 ## [0.8.2] - 2026-12-27
 
 ### Fixed（自保护与卸载通道加固）
